@@ -1,0 +1,165 @@
+# PubMedQA evidence-compression pilot
+
+Research question: **Can GradMem compress biomedical evidence into a small memory while preserving answer accuracy?**
+
+The two conditions use the same frozen `meta-llama/Llama-3.2-3B-Instruct` reader:
+
+| Condition | Evidence supplied at READ |
+| --- | --- |
+| Full context | All provided abstract evidence plus the question |
+| GradMem | 32 memory vectors plus the question, after two WRITE updates |
+
+The writer is trained with answer supervision. Its parameters are the initial memory, rank-8 WRITE-only LoRA (alpha 16, dropout 0), shared linear memory projection, and separate WRITE head. The vocabulary-sized WRITE head is a substantial trainable matrix; frozen reader weights do not make training memory negligible. WRITE uses context-only reconstruction and differentiable SGD (learning rate 0.08). The outer loss is answer-token cross-entropy differentiated through both updates, with AdamW (learning rate 1e-4, weight decay 0, gradient norm clipped at 1). No auxiliary outer reconstruction loss is added. Memory initialization, projection, head and LoRA trainable parameters remain FP32; the loaded backbone uses BF16 by default, with CUDA autocast during computation.
+
+Defaults are an initial seed of 42, microbatch 1, and effective batch 16. A final partial accumulation group is normalized by its actual number of examples. The schedule is one artificial-data epoch followed by three expert-data epochs. Learning rates and budgets are pilot starting points, not validated biomedical optima. Eager attention is deliberately used for second-order autograd. Distributed training, quantization, and gradient checkpointing are not enabled by this runner.
+
+## 1. Environment
+
+Use a separate environment for this pilot. The upstream `conda_env.yaml` describes a different, older stack; the eager pilot does not require its custom Triton/FlashAttention extensions.
+
+```bash
+python3.11 -m venv .venv-pubmedqa
+source .venv-pubmedqa/bin/activate
+python -m pip install --upgrade pip
+python -m pip install torch==2.7.1 --index-url https://download.pytorch.org/whl/cu128
+python -m pip install -r requirements-pubmedqa.txt
+```
+
+The CUDA 12.8 wheel supports Blackwell and can also run on A100 with a compatible NVIDIA driver. Confirm the cluster driver first with `nvidia-smi`; select an appropriate cluster-supported PyTorch/CUDA stack if necessary and rerun the checks. The exact GPU environment and peak memory need validation on Cedar/Blackwell. CPU tests below use PyTorch 2.7.1's CPU wheel. Python 3.12 is also covered by the local offline checks.
+
+Access to the gated Llama checkpoint must already be granted to your Hugging Face account. Authenticate on the server with `huggingface-cli login`, or use your existing Hugging Face authentication. Credentials are not written to run metadata.
+
+## 2. Prepare and lock the data
+
+Get the original [PubMedQA release](https://github.com/pubmedqa/pubmedqa). PQA-L and the official test labels are already in that repository. Download PQA-A using the link in its README, save it as `data/ori_pqaa.json`, and produce the official 200k artificial training partition with the release's splitter:
+
+```bash
+git clone https://github.com/pubmedqa/pubmedqa.git ../pubmedqa-data
+# Place the downloaded ori_pqaa.json in ../pubmedqa-data/data/ first.
+(cd ../pubmedqa-data/preprocess && python split_dataset.py pqaa)
+
+python prepare_pubmedqa.py \
+  --pqal ../pubmedqa-data/data/ori_pqal.json \
+  --test-ground-truth ../pubmedqa-data/data/test_ground_truth.json \
+  --pqaa-train ../pubmedqa-data/data/pqaa_train_set.json \
+  --output-dir data/pubmedqa_pilot \
+  --fold 0 --sample-size 20000 --sampling-seed 42
+```
+
+Preparation reproduces the official split RNG and validates the resulting 500 test PMIDs and decisions against `test_ground_truth.json`. It produces 450 expert training examples, 50 development examples, and 500 test examples. Keep the original JSON ordering; a reordered release that yields different test IDs is rejected.
+
+The artificial sample contains 10,000 yes and 10,000 no examples. PMID or normalized-context overlap with any expert example is excluded, and duplicate artificial contexts are removed before sampling. A shortage in either class is an error. PQA-A has no maybe examples. Prepared records contain only PMID, question, evidence and label; `LONG_ANSWER` and other annotation fields never enter prompts.
+
+`manifest.json` records source hashes, excluded counts, split hashes and exact sample IDs. Reuse this same directory across training seeds. Each command validates its requested files against the manifest. Training reads only artificial training, expert training and development examples. No test evaluation is automatically triggered by training.
+
+## 3. Profile full evidence and establish the baseline
+
+All commands below run from the repository root. Output directories must be new/empty, except for an explicit training resume.
+
+```bash
+python run_pubmedqa.py profile \
+  --data-dir data/pubmedqa_pilot --split expert_train \
+  --device cpu --dtype fp32 --output-dir runs/pubmedqa/profile_train
+
+python run_pubmedqa.py baseline \
+  --data-dir data/pubmedqa_pilot --split dev \
+  --output-dir runs/pubmedqa/baseline_dev
+```
+
+`profile` downloads the config/tokenizer only. It reports token lengths without truncation. `--max-context-tokens N` is an optional fail-fast resource limit, never a truncation setting. Both arms are checked against the model's position limit. Inspect long examples and budget sufficient memory for complete evidence.
+
+The model's Hub revision is resolved to an immutable commit and saved in metadata. Pin the same revision for all subsequent baseline/training runs:
+
+```bash
+MODEL_REVISION=$(python -c 'import json; print(json.load(open("runs/pubmedqa/baseline_dev/metadata.json"))["model_revision"])')
+```
+
+The fixed chat instruction and question are identical across conditions. Full context uses `prefix + evidence + suffix`; GradMem replaces only the evidence region with memory. The question is in the suffix and is never available to WRITE. Segments and complete candidate strings are tokenized separately with `add_special_tokens=False` after rendering the chat template, which already supplies its special tokens. A constant template date (`01 Jan 2025`) prevents the Llama template from inserting a changing current date. The prompt/template fingerprint, fixed date and candidate token IDs are saved with each run.
+
+The output is the highest summed log-likelihood of `yes`, `no`, or `maybe`, with no EOS term or length normalization. Answer scoring supports multi-token candidates. Training supervises only answer tokens, using the mean answer-token cross-entropy per example. There is no generated rationale or voting.
+
+## 4. Run a bounded correctness check on Cedar
+
+```bash
+python run_pubmedqa.py smoke \
+  --data-dir data/pubmedqa_pilot --revision "$MODEL_REVISION" \
+  --output-dir runs/pubmedqa/smoke_a100
+```
+
+This performs one outer update on a training microbatch and checks finite, nonzero aggregate gradients to all four writer components, no frozen-backbone gradients, an updated M0, and deterministic reset between test-time writes. It records peak GPU allocation and runtime. The check does not save a reusable trained checkpoint. Use a fresh output directory for each GPU/environment check.
+
+For a slightly longer bounded pipeline run, use `train --max-steps 10` with a separate output directory. This still selects checkpoints on development data and is not a reported experiment.
+
+## 5. Run the two-stage meta-training schedule
+
+```bash
+python run_pubmedqa.py train \
+  --data-dir data/pubmedqa_pilot --revision "$MODEL_REVISION" \
+  --seed 42 --output-dir runs/pubmedqa/gradmem_seed42
+```
+
+Development evaluation runs every 100 optimizer updates and at each epoch end. The selected `best.pt` maximizes development accuracy across both stages, breaking ties by lower development answer loss. `best_dev/` retains its predictions. `last.pt` contains writer tensors, optimizer state, RNG state, stage/epoch progress, and the next example offset; it is atomically replaced at validation checkpoints and shutdown. An interrupted job can lose work since its most recent checkpoint.
+
+Resume in the same output directory with the same settings:
+
+```bash
+python run_pubmedqa.py train \
+  --data-dir data/pubmedqa_pilot --revision "$MODEL_REVISION" \
+  --seed 42 --output-dir runs/pubmedqa/gradmem_seed42 --resume
+```
+
+The frozen model is reloaded at the checkpoint's recorded revision; only writer tensors are saved. Retain `best.pt` alongside `last.pt`. Checkpoint format, writer names/shapes, data manifest, prompt fingerprint and training settings are validated. A bounded run can resume with an increased/removed `--max-steps` limit. The outer optimizer state is retained across stages.
+
+## 6. Great Lakes / Armis2
+
+Request one GPU per run. Submit from the repository root with your account and a partition that selects the intended Blackwell GPUs. Great Lakes lists the partition as `gpu-rtx6000`; confirm your account access. On Armis2, use the site/account-specific Blackwell allocation settings provided to you.
+
+```bash
+export PUBMEDQA_PYTHON="$PWD/.venv-pubmedqa/bin/python"
+sbatch --account=YOUR_ACCOUNT --partition=gpu-rtx6000 \
+  scripts/pubmedqa.slurm train \
+  --data-dir data/pubmedqa_pilot --revision "$MODEL_REVISION" \
+  --seed 42 --output-dir runs/pubmedqa/gradmem_seed42
+```
+
+The template requests one GPU, eight CPUs, 64 GB system RAM, and twelve hours; adjust scheduling resources to your allocation. Activate/install the compatible environment before submission. Use `--resume` after a time limit. Subsequent seeds 44 and 60 use separate output directories and the same prepared data. They can run as independent jobs; multiple GPUs do not automatically pool their VRAM.
+
+## 7. Explicit final test evaluation
+
+After locking the protocol and selecting checkpoints, run:
+
+```bash
+python run_pubmedqa.py baseline \
+  --data-dir data/pubmedqa_pilot --revision "$MODEL_REVISION" --split test \
+  --output-dir runs/pubmedqa/baseline_test
+
+python run_pubmedqa.py evaluate \
+  --data-dir data/pubmedqa_pilot --split test \
+  --checkpoint runs/pubmedqa/gradmem_seed42/best.pt \
+  --output-dir runs/pubmedqa/gradmem_seed42_test
+
+python summarize_pubmedqa.py \
+  --baseline runs/pubmedqa/baseline_test \
+  --gradmem runs/pubmedqa/gradmem_seed42_test \
+  --output runs/pubmedqa/comparison_seed42.json
+```
+
+Evaluation restores memory size, K and writer settings from the checkpoint. Each example starts from M0, writes context only, and uses the resulting memory for all three candidates. Test-time WRITE keeps first-order autograd enabled but detaches each new memory state; READ does not receive the original evidence or a cached representation of it.
+
+Each evaluation stores predictions, candidate log-scores, evidence/question hashes, input lengths, the pre-update reconstruction losses, metadata and metrics. It reports accuracy, macro-F1, per-class recall, confusion matrix, evidence-position compression, memory-state bytes, WRITE/READ time and peak GPU memory. Timing includes first-batch overhead and three uncached candidate forwards; this is the implemented scoring workload, not optimized cached generation throughput. Compare runtime on the same GPU and microbatch. Inference peak memory includes the loaded model/writer; training peak memory is reported separately.
+
+The summary rejects mismatched PMIDs, gold labels, input hashes, model/tokenizer revisions, prompts, precision, manifests or splits. It reports paired accuracy differences, 95% paired bootstrap confidence intervals, agreement, and examples gained/lost by compression. For repeated seeds, pass all evaluation directories to `--gradmem`; the bootstrap resamples unique PMIDs jointly across seeds, rather than treating repeated predictions as extra independent examples. The interval quantifies test-example uncertainty conditional on the trained checkpoints. Per-seed accuracy and its sample standard deviation describe training variation separately.
+
+The proposed exploratory target is a point-estimate accuracy drop no larger than three percentage points at 32 memory vectors. This target remains a review choice. Interpret it together with the confidence interval; the pilot does not establish formal equivalence, lossless compression, or performance on longitudinal EHRs.
+
+## Offline checks
+
+```bash
+python -m pip install pytest==8.3.5
+python -m pytest -q tests
+bash -n scripts/pubmedqa.slurm
+```
+
+Tests instantiate a tiny random Llama with no network/model downloads. They cover second-order writer gradients (including a finite-difference check), frozen backbone weights, padding/EOS handling, batch invariance and reset, multi-token scoring against ordinary model logits, context exclusion at READ, writer checkpoints, data leakage guards, paired metrics, and exact resume equivalence across the two stages. Full 3B GPU memory, GPU mixed precision and scientific accuracy must still be established on the target servers.
+
+References: [GradMem paper](https://arxiv.org/abs/2603.13875), [embedding-capacity paper](https://aclanthology.org/2025.acl-long.948/), [PubMedQA](https://github.com/pubmedqa/pubmedqa), [Great Lakes hardware](https://documentation.its.umich.edu/node/4976), [Armis2 hardware](https://documentation.its.umich.edu/arc-hpc/armis2/configuration).

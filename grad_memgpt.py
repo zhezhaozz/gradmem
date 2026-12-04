@@ -3,7 +3,6 @@ from torch import nn
 from torch.nn import functional as F
 from transformers import AutoModelForCausalLM, PreTrainedModel, PretrainedConfig
 from contextlib import contextmanager
-import attn_double_bwd  # noqa: F401  # side-effect: registers attention kernels
 
 try:
     from peft import LoraConfig, TaskType, get_peft_model
@@ -137,7 +136,7 @@ class GradMemGPT(PreTrainedModel):
     """
     config_class = GradMemGPTConfig
 
-    def __init__(self, config):
+    def __init__(self, config, backbone=None):
         """
         grad_mode: "none" | "first" | "second"
         none: stop grad in inner update. Outer optimizer ignores mem pathway.
@@ -178,8 +177,14 @@ class GradMemGPT(PreTrainedModel):
         if config.pretrained_model is None and config.base_config is None:
             raise ValueError("Either pretrained_model or base_config must be provided to instantiate GradMemGPT")
 
-        # initialize base model, attention is eager to support backward pass over backward pass
-        if config.pretrained_model is not None:
+        # Eager attention works without the optional Triton/custom-kernel stack.
+        if config.attn_implementation not in ("eager", "sdpa", "flash_attention_2"):
+            import attn_double_bwd  # noqa: F401 - register custom attention kernels
+
+        # An injected backbone lets callers pin its revision and loading dtype.
+        if backbone is not None:
+            self.model = backbone
+        elif config.pretrained_model is not None:
             self.model = AutoModelForCausalLM.from_pretrained(config.pretrained_model,
                                                               attn_implementation=config.attn_implementation)
         else:
