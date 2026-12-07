@@ -22,26 +22,27 @@ uv venv --python 3.11 .venv-pubmedqa
 uv pip install --python .venv-pubmedqa/bin/python \
   --torch-backend=cu128 -r requirements-pubmedqa.txt
 uv pip check --python .venv-pubmedqa/bin/python
-source .venv-pubmedqa/bin/activate
 ```
 
-These commands use uv's virtual-environment and requirements-file workflow. `uv venv` downloads Python 3.11 if it is unavailable locally. The explicit [PyTorch backend](https://docs.astral.sh/uv/guides/integration/pytorch/#automatic-backend-selection) selects the CUDA 12.8 build even when setup runs on a login node without a GPU. The package versions remain pinned in `requirements-pubmedqa.txt`. In each new interactive shell, activate `.venv-pubmedqa` before running the `python` commands below.
+These commands use uv's virtual-environment and requirements-file workflow. `uv venv` downloads Python 3.11 if it is unavailable locally. The explicit [PyTorch backend](https://docs.astral.sh/uv/guides/integration/pytorch/#automatic-backend-selection) selects the CUDA 12.8 build even when setup runs on a login node without a GPU. The package versions remain pinned in `requirements-pubmedqa.txt`. Every execution command below uses `uv run --python .venv-pubmedqa/bin/python` to select this existing environment; shell activation is unnecessary. Run the commands from the GradMem repository root unless a command explicitly changes directory.
 
 The CUDA 12.8 wheel supports Blackwell and can also run on A100 with a compatible NVIDIA driver. Confirm the cluster driver first with `nvidia-smi`; select an appropriate cluster-supported PyTorch/CUDA stack if necessary and rerun the checks. The exact GPU environment and peak memory need validation on Cedar/Blackwell. CPU tests below use PyTorch 2.7.1's CPU wheel. Python 3.12 is also covered by the local offline checks.
 
-Access to the gated Llama checkpoint must already be granted to your Hugging Face account. Authenticate on the server with `huggingface-cli login`, or use your existing Hugging Face authentication. Credentials are not written to run metadata.
+Access to the gated Llama checkpoint must already be granted to your Hugging Face account. Authenticate on the server with `uv run --python .venv-pubmedqa/bin/python huggingface-cli login`, or use your existing Hugging Face authentication. Credentials are not written to run metadata.
 
 ## 2. Prepare and lock the data
 
-Get the original [PubMedQA release](https://github.com/pubmedqa/pubmedqa). PQA-L and the official test labels are already in that repository. **PQA-A requires a separate download:** cloning the repository does not create `data/ori_pqaa.json`. From the GradMem repository root, with the pilot environment activated, download the official file and produce its 200k artificial training partition:
+Get the original [PubMedQA release](https://github.com/pubmedqa/pubmedqa). PQA-L and the official test labels are already in that repository. **PQA-A requires a separate download:** cloning the repository does not create `data/ori_pqaa.json`. From the GradMem repository root, download the official file and produce its 200k artificial training partition:
 
 ```bash
 git clone https://github.com/pubmedqa/pubmedqa.git ../pubmedqa-data
 uvx gdown 15v1x6aQDlZymaHGP7cZJZZYFfeJt2NdS \
   -O ../pubmedqa-data/data/ori_pqaa.json
-(cd ../pubmedqa-data/preprocess && python split_dataset.py pqaa)
+PUBMEDQA_PYTHON="$PWD/.venv-pubmedqa/bin/python"
+(cd ../pubmedqa-data/preprocess && \
+  uv run --python "$PUBMEDQA_PYTHON" split_dataset.py pqaa)
 
-python prepare_pubmedqa.py \
+uv run --python .venv-pubmedqa/bin/python prepare_pubmedqa.py \
   --pqal ../pubmedqa-data/data/ori_pqal.json \
   --test-ground-truth ../pubmedqa-data/data/test_ground_truth.json \
   --pqaa-train ../pubmedqa-data/data/pqaa_train_set.json \
@@ -51,7 +52,7 @@ python prepare_pubmedqa.py \
 
 Skip the clone command if `../pubmedqa-data` already exists. `uvx` runs the downloader in its own tool environment. If the command-line download fails, use the [official PQA-A download](https://drive.google.com/open?id=15v1x6aQDlZymaHGP7cZJZZYFfeJt2NdS) and transfer the file to exactly `../pubmedqa-data/data/ori_pqaa.json` before splitting. PQA-U is not needed for this pilot.
 
-For `FileNotFoundError: '../data/ori_pqaa.json'`, check that the download exists at the above location and run the splitter from `pubmedqa-data/preprocess/`, as shown. The upstream script resolves its input relative to the current working directory. A successful split creates `pubmedqa-data/data/pqaa_train_set.json` and `pqaa_dev_set.json`.
+For `FileNotFoundError: '../data/ori_pqaa.json'`, check that the download exists at the above location and run the splitter from `pubmedqa-data/preprocess/`, as shown. The upstream script resolves its input relative to the current working directory. `PUBMEDQA_PYTHON` captures the environment's absolute interpreter path before changing directories. A successful split creates `pubmedqa-data/data/pqaa_train_set.json` and `pqaa_dev_set.json`.
 
 Preparation reproduces the official split RNG and validates the resulting 500 test PMIDs and decisions against `test_ground_truth.json`. It produces 450 expert training examples, 50 development examples, and 500 test examples. Keep the original JSON ordering; a reordered release that yields different test IDs is rejected.
 
@@ -64,11 +65,11 @@ The artificial sample contains 10,000 yes and 10,000 no examples. PMID or normal
 All commands below run from the repository root. Output directories must be new/empty, except for an explicit training resume.
 
 ```bash
-python run_pubmedqa.py profile \
+uv run --python .venv-pubmedqa/bin/python run_pubmedqa.py profile \
   --data-dir data/pubmedqa_pilot --split expert_train \
   --device cpu --dtype fp32 --output-dir runs/pubmedqa/profile_train
 
-python run_pubmedqa.py baseline \
+uv run --python .venv-pubmedqa/bin/python run_pubmedqa.py baseline \
   --data-dir data/pubmedqa_pilot --split dev \
   --output-dir runs/pubmedqa/baseline_dev
 ```
@@ -78,7 +79,7 @@ python run_pubmedqa.py baseline \
 The model's Hub revision is resolved to an immutable commit and saved in metadata. Pin the same revision for all subsequent baseline/training runs:
 
 ```bash
-MODEL_REVISION=$(python -c 'import json; print(json.load(open("runs/pubmedqa/baseline_dev/metadata.json"))["model_revision"])')
+MODEL_REVISION=$(uv run --python .venv-pubmedqa/bin/python python -c 'import json; print(json.load(open("runs/pubmedqa/baseline_dev/metadata.json"))["model_revision"])')
 ```
 
 The fixed chat instruction and question are identical across conditions. Full context uses `prefix + evidence + suffix`; GradMem replaces only the evidence region with memory. The question is in the suffix and is never available to WRITE. Segments and complete candidate strings are tokenized separately with `add_special_tokens=False` after rendering the chat template, which already supplies its special tokens. A constant template date (`01 Jan 2025`) prevents the Llama template from inserting a changing current date. The prompt/template fingerprint, fixed date and candidate token IDs are saved with each run.
@@ -88,7 +89,7 @@ The output is the highest summed log-likelihood of `yes`, `no`, or `maybe`, with
 ## 4. Run a bounded correctness check on Cedar
 
 ```bash
-python run_pubmedqa.py smoke \
+uv run --python .venv-pubmedqa/bin/python run_pubmedqa.py smoke \
   --data-dir data/pubmedqa_pilot --revision "$MODEL_REVISION" \
   --output-dir runs/pubmedqa/smoke_a100
 ```
@@ -100,7 +101,7 @@ For a slightly longer bounded pipeline run, use `train --max-steps 10` with a se
 ## 5. Run the two-stage meta-training schedule
 
 ```bash
-python run_pubmedqa.py train \
+uv run --python .venv-pubmedqa/bin/python run_pubmedqa.py train \
   --data-dir data/pubmedqa_pilot --revision "$MODEL_REVISION" \
   --seed 42 --output-dir runs/pubmedqa/gradmem_seed42
 ```
@@ -110,7 +111,7 @@ Development evaluation runs every 100 optimizer updates and at each epoch end. T
 Resume in the same output directory with the same settings:
 
 ```bash
-python run_pubmedqa.py train \
+uv run --python .venv-pubmedqa/bin/python run_pubmedqa.py train \
   --data-dir data/pubmedqa_pilot --revision "$MODEL_REVISION" \
   --seed 42 --output-dir runs/pubmedqa/gradmem_seed42 --resume
 ```
@@ -129,23 +130,23 @@ sbatch --account=YOUR_ACCOUNT --partition=gpu-rtx6000 \
   --seed 42 --output-dir runs/pubmedqa/gradmem_seed42
 ```
 
-The template requests one GPU, eight CPUs, 64 GB system RAM, and twelve hours; adjust scheduling resources to your allocation. Create the uv environment and install its dependencies before submission, on a filesystem visible to the compute nodes. `PUBMEDQA_PYTHON` points the job directly to that environment's interpreter; the batch job does not need to activate it or install packages. Use `--resume` after a time limit. Subsequent seeds 44 and 60 use separate output directories and the same prepared data. They can run as independent jobs; multiple GPUs do not automatically pool their VRAM.
+The template requests one GPU, eight CPUs, 64 GB system RAM, and twelve hours; adjust scheduling resources to your allocation. Create the uv environment and install its dependencies before submission, on a filesystem visible to the compute nodes, and ensure `uv` is available on the job's `PATH`. The launcher uses `uv run --python "$PUBMEDQA_PYTHON" python -u run_pubmedqa.py`; if `PUBMEDQA_PYTHON` is unset, it selects `.venv-pubmedqa/bin/python` under the submission directory. The batch job uses the prepared environment without an activation or package-install step. Use `--resume` after a time limit. Subsequent seeds 44 and 60 use separate output directories and the same prepared data. They can run as independent jobs; multiple GPUs do not automatically pool their VRAM.
 
 ## 7. Explicit final test evaluation
 
 After locking the protocol and selecting checkpoints, run:
 
 ```bash
-python run_pubmedqa.py baseline \
+uv run --python .venv-pubmedqa/bin/python run_pubmedqa.py baseline \
   --data-dir data/pubmedqa_pilot --revision "$MODEL_REVISION" --split test \
   --output-dir runs/pubmedqa/baseline_test
 
-python run_pubmedqa.py evaluate \
+uv run --python .venv-pubmedqa/bin/python run_pubmedqa.py evaluate \
   --data-dir data/pubmedqa_pilot --split test \
   --checkpoint runs/pubmedqa/gradmem_seed42/best.pt \
   --output-dir runs/pubmedqa/gradmem_seed42_test
 
-python summarize_pubmedqa.py \
+uv run --python .venv-pubmedqa/bin/python summarize_pubmedqa.py \
   --baseline runs/pubmedqa/baseline_test \
   --gradmem runs/pubmedqa/gradmem_seed42_test \
   --output runs/pubmedqa/comparison_seed42.json
@@ -163,8 +164,7 @@ The proposed exploratory target is a point-estimate accuracy drop no larger than
 
 ```bash
 uv pip install --python .venv-pubmedqa/bin/python pytest==8.3.5
-source .venv-pubmedqa/bin/activate
-python -m pytest -q tests
+uv run --python .venv-pubmedqa/bin/python python -m pytest -q tests
 bash -n scripts/pubmedqa.slurm
 ```
 

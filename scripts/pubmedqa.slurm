@@ -12,5 +12,5 @@ set -euo pipefail
 cd "${SLURM_SUBMIT_DIR:?Submit from the gradmem repository root}"
 export TOKENIZERS_PARALLELISM=false
 export OMP_NUM_THREADS="${SLURM_CPUS_PER_TASK:-8}"
-PYTHON_BIN="${PUBMEDQA_PYTHON:-python}"
-exec "$PYTHON_BIN" -u run_pubmedqa.py "$@"
+PYTHON_BIN="${PUBMEDQA_PYTHON:-$PWD/.venv-pubmedqa/bin/python}"
+exec uv run --python "$PYTHON_BIN" python -u run_pubmedqa.py "$@"
