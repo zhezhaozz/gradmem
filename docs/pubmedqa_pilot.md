@@ -30,7 +30,16 @@ These commands use uv's virtual-environment and requirements-file workflow. `uv 
 
 The CUDA 12.8 wheel supports Blackwell and can also run on A100 with a compatible NVIDIA driver. Confirm the cluster driver first with `nvidia-smi`; select an appropriate cluster-supported PyTorch/CUDA stack if necessary and rerun the checks. The exact GPU environment and peak memory need validation on Cedar/Blackwell. CPU tests below use PyTorch 2.7.1's CPU wheel. Python 3.12 is also covered by the local offline checks.
 
-Access to the gated Llama checkpoint must already be granted to your Hugging Face account. Authenticate on the server with `uv run --python .venv-pubmedqa/bin/python huggingface-cli login`, or use your existing Hugging Face authentication. Credentials are not written to run metadata.
+Access to the gated Llama checkpoint must already be granted to your Hugging Face account. Authenticate on the server with `uv run --python .venv-pubmedqa/bin/python hf auth login`, or use your existing Hugging Face authentication. Check the active account with `uv run --python .venv-pubmedqa/bin/python hf auth whoami`. Export the same `HF_HOME` in your shell for authentication, downloads, and the pilot runner so they use the same default token and cache locations. A setting inside `run_pubmedqa.py` does not apply to separate CLI commands. Credentials are not written to run metadata.
+
+To check model access and download the small configuration file before profiling:
+
+```bash
+uv run --python .venv-pubmedqa/bin/python hf download \
+  meta-llama/Llama-3.2-3B-Instruct config.json
+```
+
+The profile command also needs the tokenizer files, which it downloads as needed. Commands that load the model additionally need its weights. Use `hf` for Hugging Face CLI commands; `huggingface-cli` is deprecated.
 
 ## 2. Prepare and lock the data
 
