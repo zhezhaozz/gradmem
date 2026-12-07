@@ -33,11 +33,12 @@ Access to the gated Llama checkpoint must already be granted to your Hugging Fac
 
 ## 2. Prepare and lock the data
 
-Get the original [PubMedQA release](https://github.com/pubmedqa/pubmedqa). PQA-L and the official test labels are already in that repository. Download PQA-A using the link in its README, save it as `data/ori_pqaa.json`, and produce the official 200k artificial training partition with the release's splitter:
+Get the original [PubMedQA release](https://github.com/pubmedqa/pubmedqa). PQA-L and the official test labels are already in that repository. **PQA-A requires a separate download:** cloning the repository does not create `data/ori_pqaa.json`. From the GradMem repository root, with the pilot environment activated, download the official file and produce its 200k artificial training partition:
 
 ```bash
 git clone https://github.com/pubmedqa/pubmedqa.git ../pubmedqa-data
-# Place the downloaded ori_pqaa.json in ../pubmedqa-data/data/ first.
+uvx gdown 15v1x6aQDlZymaHGP7cZJZZYFfeJt2NdS \
+  -O ../pubmedqa-data/data/ori_pqaa.json
 (cd ../pubmedqa-data/preprocess && python split_dataset.py pqaa)
 
 python prepare_pubmedqa.py \
@@ -47,6 +48,10 @@ python prepare_pubmedqa.py \
   --output-dir data/pubmedqa_pilot \
   --fold 0 --sample-size 20000 --sampling-seed 42
 ```
+
+Skip the clone command if `../pubmedqa-data` already exists. `uvx` runs the downloader in its own tool environment. If the command-line download fails, use the [official PQA-A download](https://drive.google.com/open?id=15v1x6aQDlZymaHGP7cZJZZYFfeJt2NdS) and transfer the file to exactly `../pubmedqa-data/data/ori_pqaa.json` before splitting. PQA-U is not needed for this pilot.
+
+For `FileNotFoundError: '../data/ori_pqaa.json'`, check that the download exists at the above location and run the splitter from `pubmedqa-data/preprocess/`, as shown. The upstream script resolves its input relative to the current working directory. A successful split creates `pubmedqa-data/data/pqaa_train_set.json` and `pqaa_dev_set.json`.
 
 Preparation reproduces the official split RNG and validates the resulting 500 test PMIDs and decisions against `test_ground_truth.json`. It produces 450 expert training examples, 50 development examples, and 500 test examples. Keep the original JSON ordering; a reordered release that yields different test IDs is rejected.
 
