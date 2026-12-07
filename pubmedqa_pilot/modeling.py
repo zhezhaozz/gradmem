@@ -99,7 +99,7 @@ def build_read_batch(base_model, examples, candidate_ids, memories=None):
     for i, (example, answer) in enumerate(zip(examples, candidate_ids)):
         def embeddings(ids):
             return embed(torch.tensor(ids, dtype=torch.long, device=device))
-        # Explicit dtype cast preserves gradients to FP32 memories through BF16 READ.
+        # Match the reader's embedding dtype without detaching the memory graph.
         evidence = embeddings(example.context) if memories is None else memories[i].to(embed.weight.dtype)
         sequence = torch.cat([embeddings(example.prefix), evidence,
                               embeddings(example.suffix), embeddings(answer)], dim=0)
@@ -150,6 +150,9 @@ class PubMedQAGradMem(GradMemGPT):
             raise ValueError("PubMedQA pilot requires frozen backbone, WRITE LoRA/head, shared projection, "
                              "SGD, full second-order updates and eager attention without checkpointing")
         super().__init__(config, backbone=backbone)
+        # Match upstream BF16 runs: cast the complete wrapper after creating the
+        # memory/head/projection and PEFT adapters, which can initialize in FP32.
+        self.to(dtype=self.model.get_input_embeddings().weight.dtype)
 
     def write_context(self, context_ids, context_mask, meta_train=False):
         """WRITE has no query or target argument. Test-time graphs are discarded each step."""
@@ -181,7 +184,7 @@ class PubMedQAGradMem(GradMemGPT):
                 if not torch.isfinite(gradient).all() or not torch.isfinite(per_sample).all():
                     raise FloatingPointError("Non-finite WRITE loss/gradient")
                 losses.append(per_sample.detach())
-                memory = memory - self.lr * gradient  # FP32 fast state, differentiable in training.
+                memory = memory - self.lr * gradient  # Keep the model dtype and the training graph.
                 if not meta_train:
                     memory = memory.detach().requires_grad_(True)
             projected = self.mem_proj(memory)
@@ -214,4 +217,6 @@ class PubMedQAGradMem(GradMemGPT):
             for name, value in state.items():
                 if value.shape != parameters[name].shape:
                     raise ValueError(f"Writer shape mismatch: {name}")
+                if value.dtype != parameters[name].dtype:
+                    raise ValueError(f"Writer dtype mismatch: {name}: {value.dtype} != {parameters[name].dtype}")
                 parameters[name].copy_(value)

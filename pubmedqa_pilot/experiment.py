@@ -71,14 +71,14 @@ def load_components(args, checkpoint=None, tokenizer_only=False):
                 "chat_template_date": CHAT_TEMPLATE_DATE,
                 "prompt_version": PROMPT_VERSION, "candidate_token_ids": encoder.candidates,
                 "candidate_scoring": "sum_log_prob_no_eos_no_length_normalization",
-                "dtype": args.dtype, "seed": args.seed,
+                "dtype": args.dtype, "parameter_precision": "uniform", "seed": args.seed,
                 "manifest_sha256": sha256_file(Path(args.data_dir) / "manifest.json"),
                 "max_position_embeddings": config.max_position_embeddings,
                 "environment": environment_metadata()}
     if saved:
         for key in ("model_revision", "tokenizer_revision", "chat_template_sha256", "chat_template_date", "prompt_version",
-                    "candidate_token_ids", "manifest_sha256", "dtype"):
-            if saved[key] != metadata[key]:
+                    "candidate_token_ids", "manifest_sha256", "dtype", "parameter_precision"):
+            if saved.get(key) != metadata[key]:
                 raise ValueError(f"Checkpoint provenance differs: {key}")
     if tokenizer_only:
         return None, encoder, metadata

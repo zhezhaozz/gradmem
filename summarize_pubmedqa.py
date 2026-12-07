@@ -31,6 +31,8 @@ def main():
             first_config, first_settings = meta["gradmem_config"], settings
         elif meta["gradmem_config"] != first_config or settings != first_settings:
             raise ValueError("Repeated seeds must use the same GradMem configuration and training settings")
+        if base_meta.get("parameter_precision") != meta.get("parameter_precision"):
+            raise ValueError("Unmatched comparison: parameter_precision")
         for key in ("model_id", "model_revision", "tokenizer_revision", "chat_template_sha256", "chat_template_date", "prompt_version",
                     "candidate_token_ids", "candidate_scoring", "manifest_sha256", "dtype", "split"):
             if base_meta[key] != meta[key]:
