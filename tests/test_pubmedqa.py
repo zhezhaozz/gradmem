@@ -14,7 +14,7 @@ from transformers import AutoModelForCausalLM, LlamaConfig
 from grad_memgpt import GradMemGPTConfig
 from pubmedqa_pilot.data import (LABELS, SPLIT_FILES, context_key, load_split, record,
                                 sample_artificial, sha256_file, write_json)
-from pubmedqa_pilot.experiment import (evaluate, load_checkpoint, smoke, train)
+from pubmedqa_pilot.experiment import (evaluate, load_checkpoint, load_components, smoke, train)
 from pubmedqa_pilot.metrics import classification_metrics, compare_predictions
 from pubmedqa_pilot.modeling import (EncodedExample, PromptEncoder, PubMedQAGradMem,
                                     answer_log_probs, build_read_batch, read_answers)
@@ -146,8 +146,9 @@ def test_outer_write_head_gradient_matches_finite_difference():
     assert numerical == pytest.approx(gradient[index].item(), rel=0.12, abs=3e-4)
 
 
-def test_writer_checkpoint_round_trip(tmp_path):
-    model = tiny_model().eval()
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_writer_checkpoint_round_trip(tmp_path, dtype):
+    model = tiny_model().to(dtype).eval()
     state = model.writer_state()
     assert all("lora_" in n or n == "mem" or n.startswith(("mem_proj.", "write_head.")) for n in state)
     torch.save(state, tmp_path / "writer.pt")
@@ -157,22 +158,71 @@ def test_writer_checkpoint_round_trip(tmp_path):
     torch.testing.assert_close(model.mem.cpu(), state["mem"])
     with pytest.raises(ValueError, match="checkpoint mismatch"):
         model.load_writer_state({})
+    other_dtype = torch.float32 if dtype == torch.bfloat16 else torch.bfloat16
+    with pytest.raises(ValueError, match="Writer dtype mismatch"):
+        model.load_writer_state({name: value.to(other_dtype) for name, value in state.items()})
 
 
-def test_bfloat_backbone_with_float_writer_has_finite_meta_gradients():
+def test_bfloat_writer_meta_gradients_updates_and_reset():
     template = tiny_model()
     backbone = AutoModelForCausalLM.from_config(template.config.base_config,
                                                torch_dtype=torch.bfloat16, attn_implementation="eager")
     model = PubMedQAGradMem(template.config, backbone=backbone)
-    assert model.mem.dtype == model.write_head.weight.dtype == torch.float32
+    assert all(p.dtype == torch.bfloat16 for p in model.parameters())
+    before = {name: p.detach().clone() for name, p in model.named_parameters()}
     encoder = PromptEncoder(ToyTokenizer())
+    ids, mask = encoder.contexts(examples(), torch.device("cpu"))
     with torch.autocast("cpu", dtype=torch.bfloat16):
-        loss, _ = model.answer_loss(examples(), encoder)
+        memory, _ = model.write_context(ids, mask, meta_train=True)
+        assert memory.dtype == torch.bfloat16
+        assert not torch.equal(memory[0], model.mem)
+        scores, counts = model.read_answers(memory, examples(),
+                                             [encoder.candidates[e.label] for e in examples()])
+        loss = (-scores / counts).mean()
+        assert loss.dtype == torch.float32
     loss.backward()
     assert torch.isfinite(loss)
+    groups = {"mem": 0., "mem_proj": 0., "write_head": 0., "lora": 0.}
     for name, param in model.named_parameters():
         if param.requires_grad:
             assert param.grad is not None and torch.isfinite(param.grad).all(), name
+            assert param.grad.dtype == torch.bfloat16
+            group = "lora" if "lora_" in name else name.split(".")[0]
+            groups[group] += param.grad.float().abs().sum().item()
+        else:
+            assert param.grad is None, name
+    assert all(value > 0 for value in groups.values()), groups
+    params = [p for p in model.parameters() if p.requires_grad]
+    torch.nn.utils.clip_grad_norm_(params, 1.0, error_if_nonfinite=True)
+    torch.optim.AdamW(params, lr=1e-4, weight_decay=0).step()
+    assert not torch.equal(before["mem"], model.mem)
+    for name, param in model.named_parameters():
+        assert torch.isfinite(param).all(), name
+        if not param.requires_grad:
+            assert torch.equal(before[name], param), name
+    assert all(value.dtype == torch.bfloat16 for value in model.writer_state().values())
+    model.eval()
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        first, _ = model.write_context(ids, mask)
+        second, _ = model.write_context(ids, mask)
+    assert first.dtype == torch.bfloat16 and not first.requires_grad
+    assert torch.equal(first, second)
+
+
+def test_loader_rejects_checkpoint_with_old_precision_policy(tmp_path, monkeypatch):
+    config = tiny_model().model.config
+    config._commit_hash = "pinned"
+    monkeypatch.setattr("pubmedqa_pilot.experiment.AutoConfig.from_pretrained", lambda *a, **kw: config)
+    monkeypatch.setattr("pubmedqa_pilot.experiment.AutoTokenizer.from_pretrained", lambda *a, **kw: ToyTokenizer())
+    write_json(tmp_path / "manifest.json", {})
+    args = Namespace(seed=42, device="cpu", dtype="fp32", model="test", revision="pinned",
+                     data_dir=str(tmp_path), max_context_tokens=None)
+    _, _, metadata = load_components(args, tokenizer_only=True)
+    assert metadata["parameter_precision"] == "uniform"
+    load_components(args, checkpoint={"metadata": metadata}, tokenizer_only=True)
+    old_metadata = {k: v for k, v in metadata.items() if k != "parameter_precision"}
+    with pytest.raises(ValueError, match="Checkpoint provenance differs: parameter_precision"):
+        load_components(args, checkpoint={"metadata": old_metadata}, tokenizer_only=True)
 
 
 def test_preparation_removes_conclusions_overlap_and_balances():
@@ -224,7 +274,8 @@ def test_summary_cli_validates_protocol(tmp_path):
     mem.mkdir()
     meta = {"model_id": "test", "model_revision": "pinned", "tokenizer_revision": "pinned",
             "chat_template_sha256": "template", "chat_template_date": "01 Jan 2025", "prompt_version": "v1", "candidate_token_ids": {},
-            "candidate_scoring": "sum", "manifest_sha256": "manifest", "dtype": "fp32", "split": "test"}
+            "candidate_scoring": "sum", "manifest_sha256": "manifest", "dtype": "fp32",
+            "parameter_precision": "uniform", "split": "test"}
     write_json(base / "metadata.json", {**meta, "condition": "full_context"})
     write_json(mem / "metadata.json", {**meta, "condition": "gradmem", "training_seed": 42,
                                         "training_settings": {"seed": 42, "K": 2}, "gradmem_config": {"K": 2}})
@@ -242,6 +293,11 @@ def test_summary_cli_validates_protocol(tmp_path):
     write_json(mem / "metadata.json", changed)
     rejected = subprocess.run(command, capture_output=True, text=True)
     assert rejected.returncode != 0 and "Unmatched comparison: model_revision" in rejected.stderr
+    changed["model_revision"] = meta["model_revision"]
+    del changed["parameter_precision"]
+    write_json(mem / "metadata.json", changed)
+    rejected = subprocess.run(command, capture_output=True, text=True)
+    assert rejected.returncode != 0 and "Unmatched comparison: parameter_precision" in rejected.stderr
 
 
 def prepared_toy_data(path):
@@ -258,39 +314,41 @@ def prepared_toy_data(path):
     return path
 
 
-def training_args(data, out, max_steps=None):
-    return Namespace(data_dir=str(data), output_dir=str(out), device="cpu", dtype="fp32", seed=42,
+def training_args(data, out, max_steps=None, dtype="fp32"):
+    return Namespace(data_dir=str(data), output_dir=str(out), device="cpu", dtype=dtype, seed=42,
                      microbatch=1, effective_batch=2, learning_rate=1e-4, artificial_epochs=1,
                      expert_epochs=1, eval_every=1, max_steps=max_steps, max_context_tokens=None,
                      memory_tokens=3, K=2, inner_lr=0.08)
 
 
-def test_training_resume_and_evaluation_without_test_access(tmp_path):
+@pytest.mark.parametrize("dtype", ["fp32", "bf16"])
+def test_training_resume_and_evaluation_without_test_access(tmp_path, dtype):
     data = prepared_toy_data(tmp_path / "data")
     # Training must succeed even if test examples are completely inaccessible.
     (data / "test.jsonl").unlink()
     encoder = PromptEncoder(ToyTokenizer())
     metadata = {"max_position_embeddings": 512, "seed": 42, "manifest_sha256": sha256_file(data / "manifest.json")}
-    initial = tiny_model()
+    torch_dtype = torch.bfloat16 if dtype == "bf16" else torch.float32
+    initial = tiny_model().to(torch_dtype)
     full, resumed = copy.deepcopy(initial), copy.deepcopy(initial)
     full_out, resumed_out = tmp_path / "full", tmp_path / "resumed"
     full_out.mkdir()
     resumed_out.mkdir()
-    train(training_args(data, full_out), full, encoder, metadata)
-    train(training_args(data, resumed_out, max_steps=1), resumed, encoder, metadata)
+    train(training_args(data, full_out, dtype=dtype), full, encoder, metadata)
+    train(training_args(data, resumed_out, max_steps=1, dtype=dtype), resumed, encoder, metadata)
     checkpoint = load_checkpoint(resumed_out / "last.pt")
-    restored = tiny_model()
+    restored = tiny_model().to(torch_dtype)
     restored.load_state_dict(initial.state_dict())  # Same immutable backbone for this offline test.
     restored.load_writer_state(checkpoint["writer"])
-    train(training_args(data, resumed_out), restored, encoder, metadata, checkpoint)
+    train(training_args(data, resumed_out, dtype=dtype), restored, encoder, metadata, checkpoint)
     for name, value in full.writer_state().items():
         torch.testing.assert_close(value, restored.writer_state()[name], rtol=0, atol=0)
     rows = load_split(data, "dev")
-    pred, metrics = evaluate(restored, encoder, rows, metadata, torch.device("cpu"), batch_size=2, dtype="fp32")
+    pred, metrics = evaluate(restored, encoder, rows, metadata, torch.device("cpu"), batch_size=2, dtype=dtype)
     assert len(pred) == metrics["n"] == 3
     assert all(set(p["candidate_log_scores"]) == set(LABELS) for p in pred)
     assert json.loads((resumed_out / "training_summary.json").read_text())["completed_schedule"]
     smoke_out = tmp_path / "smoke"
     smoke_out.mkdir()
-    smoke(training_args(data, smoke_out), restored, encoder, metadata)
+    smoke(training_args(data, smoke_out, dtype=dtype), restored, encoder, metadata)
     assert json.loads((smoke_out / "smoke.json").read_text())["passed"]

@@ -14,7 +14,8 @@ def parser():
     p.add_argument("--model", default="meta-llama/Llama-3.2-3B-Instruct")
     p.add_argument("--revision", default="main", help="Resolved to an immutable Hub commit on loading")
     p.add_argument("--device", default="cuda")
-    p.add_argument("--dtype", choices=["bf16", "fp32"], default="bf16")
+    p.add_argument("--dtype", choices=["bf16", "fp32"], default="bf16",
+                   help="Precision for all backbone and writer parameters, including memory (default: bf16)")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--split", choices=["expert_train", "dev", "test"], default="dev",
                    help="Evaluation/profile split; train always reads artificial_train, expert_train, dev only")

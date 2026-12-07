@@ -9,7 +9,9 @@ The two conditions use the same frozen `meta-llama/Llama-3.2-3B-Instruct` reader
 | Full context | All provided abstract evidence plus the question |
 | GradMem | 32 memory vectors plus the question, after two WRITE updates |
 
-The writer is trained with answer supervision. Its parameters are the initial memory, rank-8 WRITE-only LoRA (alpha 16, dropout 0), shared linear memory projection, and separate WRITE head. The vocabulary-sized WRITE head is a substantial trainable matrix; frozen reader weights do not make training memory negligible. WRITE uses context-only reconstruction and differentiable SGD (learning rate 0.08). The outer loss is answer-token cross-entropy differentiated through both updates, with AdamW (learning rate 1e-4, weight decay 0, gradient norm clipped at 1). No auxiliary outer reconstruction loss is added. Memory initialization, projection, head and LoRA trainable parameters remain FP32; the loaded backbone uses BF16 by default, with CUDA autocast during computation.
+The writer is trained with answer supervision. Its parameters are the initial memory, rank-8 WRITE-only LoRA (alpha 16, dropout 0), shared linear memory projection, and separate WRITE head. The vocabulary-sized WRITE head is a substantial trainable matrix; frozen reader weights do not make training memory negligible. WRITE uses context-only reconstruction and differentiable SGD (learning rate 0.08). The outer loss is answer-token cross-entropy differentiated through both updates, with AdamW (learning rate 1e-4, weight decay 0, gradient norm clipped at 1). No auxiliary outer reconstruction loss is added.
+
+The default `--dtype bf16` follows the original GradMem BF16 setup: the frozen backbone, initial memory, per-example memory updates, projection, WRITE head and WRITE-only LoRA parameters all use BF16. The complete wrapper is converted after its writer modules are created. CUDA autocast remains enabled, while WRITE/READ cross-entropy and answer-score reductions use FP32. `--dtype fp32` selects FP32 for all parameters when running CPU checks or debugging. The full-context baseline uses the same backbone precision as GradMem.
 
 Defaults are an initial seed of 42, microbatch 1, and effective batch 16. A final partial accumulation group is normalized by its actual number of examples. The schedule is one artificial-data epoch followed by three expert-data epochs. Learning rates and budgets are pilot starting points, not validated biomedical optima. Eager attention is deliberately used for second-order autograd. Distributed training, quantization, and gradient checkpointing are not enabled by this runner.
 
@@ -116,7 +118,9 @@ uv run --python .venv-pubmedqa/bin/python run_pubmedqa.py train \
   --seed 42 --output-dir runs/pubmedqa/gradmem_seed42 --resume
 ```
 
-The frozen model is reloaded at the checkpoint's recorded revision; only writer tensors are saved. Retain `best.pt` alongside `last.pt`. Checkpoint format, writer names/shapes, data manifest, prompt fingerprint and training settings are validated. A bounded run can resume with an increased/removed `--max-steps` limit. The outer optimizer state is retained across stages.
+The frozen model is reloaded at the checkpoint's recorded revision; only writer tensors are saved. Retain `best.pt` alongside `last.pt`. Checkpoint format, writer names/shapes/dtypes, parameter precision policy, data manifest, prompt fingerprint and training settings are validated. A bounded run can resume with an increased/removed `--max-steps` limit. The outer optimizer state is retained across stages.
+
+Run metadata records `parameter_precision: "uniform"`. Start fresh output directories when switching from the earlier BF16-backbone/FP32-writer implementation: its checkpoints are rejected, and the comparison script rejects mixing old and new precision-policy metadata. Run both evaluation conditions with the updated code.
 
 ## 6. Great Lakes / Armis2
 
@@ -168,6 +172,6 @@ uv run --python .venv-pubmedqa/bin/python python -m pytest -q tests
 bash -n scripts/pubmedqa.slurm
 ```
 
-Tests instantiate a tiny random Llama with no network/model downloads. They cover second-order writer gradients (including a finite-difference check), frozen backbone weights, padding/EOS handling, batch invariance and reset, multi-token scoring against ordinary model logits, context exclusion at READ, writer checkpoints, data leakage guards, paired metrics, and exact resume equivalence across the two stages. Full 3B GPU memory, GPU mixed precision and scientific accuracy must still be established on the target servers.
+Tests instantiate a tiny random Llama with no network/model downloads. They cover second-order writer gradients (including a finite-difference check), BF16 memory/writer gradients and optimizer updates, frozen backbone weights, padding/EOS handling, batch invariance and reset, multi-token scoring against ordinary model logits, context exclusion at READ, writer checkpoints and dtype validation, data leakage guards, paired metrics, and exact resume equivalence across the two stages. The BF16 offline checks run on CPU; full 3B GPU memory, CUDA BF16 behavior and scientific accuracy must still be established on the target servers.
 
 References: [GradMem paper](https://arxiv.org/abs/2603.13875), [embedding-capacity paper](https://aclanthology.org/2025.acl-long.948/), [PubMedQA](https://github.com/pubmedqa/pubmedqa), [Great Lakes hardware](https://documentation.its.umich.edu/node/4976), [Armis2 hardware](https://documentation.its.umich.edu/arc-hpc/armis2/configuration).
