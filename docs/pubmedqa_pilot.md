@@ -15,15 +15,17 @@ Defaults are an initial seed of 42, microbatch 1, and effective batch 16. A fina
 
 ## 1. Environment
 
-Use a separate environment for this pilot. The upstream `conda_env.yaml` describes a different, older stack; the eager pilot does not require its custom Triton/FlashAttention extensions.
+Use `uv` to create a separate environment for this pilot. Install it using the [official uv instructions](https://docs.astral.sh/uv/getting-started/installation/) if needed, then run the following from the repository root. The upstream `conda_env.yaml` describes a different, older stack; the eager pilot does not require its custom Triton/FlashAttention extensions.
 
 ```bash
-python3.11 -m venv .venv-pubmedqa
+uv venv --python 3.11 .venv-pubmedqa
+uv pip install --python .venv-pubmedqa/bin/python \
+  --torch-backend=cu128 -r requirements-pubmedqa.txt
+uv pip check --python .venv-pubmedqa/bin/python
 source .venv-pubmedqa/bin/activate
-python -m pip install --upgrade pip
-python -m pip install torch==2.7.1 --index-url https://download.pytorch.org/whl/cu128
-python -m pip install -r requirements-pubmedqa.txt
 ```
+
+These commands use uv's virtual-environment and requirements-file workflow. `uv venv` downloads Python 3.11 if it is unavailable locally. The explicit [PyTorch backend](https://docs.astral.sh/uv/guides/integration/pytorch/#automatic-backend-selection) selects the CUDA 12.8 build even when setup runs on a login node without a GPU. The package versions remain pinned in `requirements-pubmedqa.txt`. In each new interactive shell, activate `.venv-pubmedqa` before running the `python` commands below.
 
 The CUDA 12.8 wheel supports Blackwell and can also run on A100 with a compatible NVIDIA driver. Confirm the cluster driver first with `nvidia-smi`; select an appropriate cluster-supported PyTorch/CUDA stack if necessary and rerun the checks. The exact GPU environment and peak memory need validation on Cedar/Blackwell. CPU tests below use PyTorch 2.7.1's CPU wheel. Python 3.12 is also covered by the local offline checks.
 
@@ -122,7 +124,7 @@ sbatch --account=YOUR_ACCOUNT --partition=gpu-rtx6000 \
   --seed 42 --output-dir runs/pubmedqa/gradmem_seed42
 ```
 
-The template requests one GPU, eight CPUs, 64 GB system RAM, and twelve hours; adjust scheduling resources to your allocation. Activate/install the compatible environment before submission. Use `--resume` after a time limit. Subsequent seeds 44 and 60 use separate output directories and the same prepared data. They can run as independent jobs; multiple GPUs do not automatically pool their VRAM.
+The template requests one GPU, eight CPUs, 64 GB system RAM, and twelve hours; adjust scheduling resources to your allocation. Create the uv environment and install its dependencies before submission, on a filesystem visible to the compute nodes. `PUBMEDQA_PYTHON` points the job directly to that environment's interpreter; the batch job does not need to activate it or install packages. Use `--resume` after a time limit. Subsequent seeds 44 and 60 use separate output directories and the same prepared data. They can run as independent jobs; multiple GPUs do not automatically pool their VRAM.
 
 ## 7. Explicit final test evaluation
 
@@ -155,7 +157,8 @@ The proposed exploratory target is a point-estimate accuracy drop no larger than
 ## Offline checks
 
 ```bash
-python -m pip install pytest==8.3.5
+uv pip install --python .venv-pubmedqa/bin/python pytest==8.3.5
+source .venv-pubmedqa/bin/activate
 python -m pytest -q tests
 bash -n scripts/pubmedqa.slurm
 ```

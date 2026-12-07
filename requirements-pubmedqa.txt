@@ -1,4 +1,4 @@
-# Install the appropriate PyTorch wheel first; see docs/pubmedqa_pilot.md.
+# Select the PyTorch backend when installing; see docs/pubmedqa_pilot.md.
 torch==2.7.1
 transformers==4.51.3
 peft==0.15.2
