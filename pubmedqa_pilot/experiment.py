@@ -53,7 +53,8 @@ def memory_config(model_id, args):
 def load_components(args, checkpoint=None, tokenizer_only=False):
     set_seed(args.seed)
     device = torch.device(args.device)
-    if args.dtype == "bf16" and (device.type != "cuda" or not torch.cuda.is_bf16_supported()):
+    # Profiling only loads config/tokenizer; no model tensors need a compute dtype.
+    if not tokenizer_only and args.dtype == "bf16" and (device.type != "cuda" or not torch.cuda.is_bf16_supported()):
         raise ValueError("BF16 mode requires a supported CUDA GPU; use --dtype fp32 for CPU checks")
     saved = checkpoint["metadata"] if checkpoint else None
     model_id = saved["model_id"] if saved else args.model

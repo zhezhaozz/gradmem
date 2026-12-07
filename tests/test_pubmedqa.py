@@ -225,6 +225,36 @@ def test_loader_rejects_checkpoint_with_old_precision_policy(tmp_path, monkeypat
         load_components(args, checkpoint={"metadata": old_metadata}, tokenizer_only=True)
 
 
+def test_cpu_profile_ignores_model_precision_without_loading_weights(tmp_path, monkeypatch):
+    from run_pubmedqa import main, parser
+
+    config = tiny_model().model.config
+    config._commit_hash = "pinned"
+    monkeypatch.setattr("pubmedqa_pilot.experiment.AutoConfig.from_pretrained", lambda *a, **kw: config)
+    monkeypatch.setattr("pubmedqa_pilot.experiment.AutoTokenizer.from_pretrained", lambda *a, **kw: ToyTokenizer())
+
+    def unexpected_call(*args, **kwargs):
+        raise AssertionError("CPU profiling must not load model weights or check GPU BF16 support")
+
+    monkeypatch.setattr("pubmedqa_pilot.experiment.AutoModelForCausalLM.from_pretrained", unexpected_call)
+    monkeypatch.setattr(torch.cuda, "is_bf16_supported", unexpected_call)
+    data = prepared_toy_data(tmp_path / "data")
+    output = tmp_path / "profile"
+    argv = ["profile", "--data-dir", str(data), "--output-dir", str(output),
+            "--device", "cpu", "--split", "expert_train"]
+    args = parser().parse_args(argv)
+    assert args.dtype == "bf16"
+    monkeypatch.setattr(sys, "argv", ["run_pubmedqa.py", *argv])
+    main()
+    result = json.loads((output / "profile.json").read_text())
+    assert result["split"] == "expert_train" and result["n"] == 3
+    assert result["context_tokens"]["min"] > 0
+    # Actual model operations retain the supported-CUDA requirement for BF16.
+    args.command = "baseline"
+    with pytest.raises(ValueError, match="BF16 mode requires a supported CUDA GPU"):
+        load_components(args)
+
+
 def test_preparation_removes_conclusions_overlap_and_balances():
     def original(text, label="yes"):
         return {"QUESTION": "Question?", "CONTEXTS": [text], "final_decision": label,

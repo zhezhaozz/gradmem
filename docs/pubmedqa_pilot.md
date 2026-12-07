@@ -69,14 +69,14 @@ All commands below run from the repository root. Output directories must be new/
 ```bash
 uv run --python .venv-pubmedqa/bin/python run_pubmedqa.py profile \
   --data-dir data/pubmedqa_pilot --split expert_train \
-  --device cpu --dtype fp32 --output-dir runs/pubmedqa/profile_train
+  --device cpu --output-dir runs/pubmedqa/profile_train
 
 uv run --python .venv-pubmedqa/bin/python run_pubmedqa.py baseline \
   --data-dir data/pubmedqa_pilot --split dev \
   --output-dir runs/pubmedqa/baseline_dev
 ```
 
-`profile` downloads the config/tokenizer only. It reports token lengths without truncation. `--max-context-tokens N` is an optional fail-fast resource limit, never a truncation setting. Both arms are checked against the model's position limit. Inspect long examples and budget sufficient memory for complete evidence.
+`profile` downloads the config/tokenizer only and performs no model forward or backward passes, so model precision does not apply. It runs on CPU with the default arguments and does not check GPU BF16 support. The baseline, smoke test, training and evaluation commands use BF16 by default. Profiling reports token lengths without truncation. `--max-context-tokens N` is an optional fail-fast resource limit, never a truncation setting. Both arms are checked against the model's position limit. Inspect long examples and budget sufficient memory for complete evidence.
 
 The model's Hub revision is resolved to an immutable commit and saved in metadata. Pin the same revision for all subsequent baseline/training runs:
 
