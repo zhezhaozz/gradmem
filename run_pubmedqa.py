@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+os.environ.setdefault("HF_HOME", "/nfs/turbo/umms-vgvinodv/users/zzhaozhe/cache")
 from pathlib import Path
 
 
