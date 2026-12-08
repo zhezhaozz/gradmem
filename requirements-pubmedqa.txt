@@ -1,0 +1,7 @@
+# Select the PyTorch backend when installing; see docs/pubmedqa_pilot.md.
+torch==2.7.1
+transformers==4.51.3
+peft==0.15.2
+numpy==2.2.6
+accelerate==1.16.0
+tokenizers==0.21.4

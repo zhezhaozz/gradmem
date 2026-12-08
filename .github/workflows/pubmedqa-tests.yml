@@ -1,0 +1,20 @@
+name: PubMedQA offline checks
+on:
+  pull_request:
+  push:
+    branches: [pubmedqa-pilot]
+jobs:
+  cpu-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: '0.13.9'
+      - run: uv venv --python 3.11 .venv-pubmedqa
+      - run: uv pip install --python .venv-pubmedqa/bin/python --torch-backend=cpu -r requirements-pubmedqa.txt pytest==8.3.5
+      - run: uv run --python .venv-pubmedqa/bin/python python -m pytest -q tests
+      - run: bash -n scripts/pubmedqa.slurm
