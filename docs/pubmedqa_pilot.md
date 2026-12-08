@@ -2,18 +2,21 @@
 
 Research question: **Can GradMem compress biomedical evidence into a small memory while preserving answer accuracy?**
 
-The two conditions use the same frozen `meta-llama/Llama-3.2-3B-Instruct` reader:
+All three conditions start from the same pinned `meta-llama/Llama-3.2-3B-Instruct` checkpoint:
 
-| Condition | Evidence supplied at READ |
-| --- | --- |
-| Full context | All provided abstract evidence plus the question |
-| GradMem | 32 memory vectors plus the question, after two WRITE updates |
+| Condition | Evidence supplied at READ | PubMedQA training |
+| --- | --- | --- |
+| Full context (`baseline`) | All provided abstract evidence plus the question | None; frozen reference |
+| Full-context LoRA (`train-sft`) | All provided abstract evidence plus the question | Answer-only supervised fine-tuning of LoRA adapters |
+| GradMem (`train`) | 32 memory vectors plus the question, after two WRITE updates | Meta-training of the writer; frozen reader |
 
-The writer is trained with answer supervision. Its parameters are the initial memory, rank-8 WRITE-only LoRA (alpha 16, dropout 0), shared linear memory projection, and separate WRITE head. The vocabulary-sized WRITE head is a substantial trainable matrix; frozen reader weights do not make training memory negligible. WRITE uses context-only reconstruction and differentiable SGD (learning rate 0.08). The outer loss is answer-token cross-entropy differentiated through both updates, with AdamW (learning rate 1e-4, weight decay 0, gradient norm clipped at 1). No auxiliary outer reconstruction loss is added.
+The GradMem writer is trained with answer supervision. Its parameters are the initial memory, rank-8 WRITE-only LoRA (alpha 16, dropout 0), shared linear memory projection, and separate WRITE head. The vocabulary-sized WRITE head is a substantial trainable matrix; frozen reader weights do not make training memory negligible. WRITE uses context-only reconstruction and differentiable SGD. The completed Cedar pilot used `--inner-lr 0.0008`, selected provisionally from bounded checks; pass it explicitly because the legacy CLI default remains 0.08. The outer loss is answer-token cross-entropy differentiated through both updates, with AdamW (learning rate 1e-4, weight decay 0, gradient norm clipped at 1). No auxiliary outer reconstruction loss is added.
 
-The default `--dtype bf16` follows the original GradMem BF16 setup: the frozen backbone, initial memory, per-example memory updates, projection, WRITE head and WRITE-only LoRA parameters all use BF16. The complete wrapper is converted after its writer modules are created. CUDA autocast remains enabled, while WRITE/READ cross-entropy and answer-score reductions use FP32. `--dtype fp32` selects FP32 for all parameters when running CPU checks or debugging. The full-context baseline uses the same backbone precision as GradMem.
+The fine-tuned full-context baseline uses the same LoRA rank, alpha and dropout on `q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`, `up_proj`, and `down_proj` in every transformer layer. Only its adapters are trainable; the original embeddings, backbone matrices and LM head stay frozen. Its adapters remain enabled for both training and evaluation. It has no memory vectors, reconstruction objective or inner updates. This matches answer supervision and the training schedule, but does not equalize trainable parameter count or compute: GradMem also trains a large WRITE head, projection and initial memory.
 
-Defaults are an initial seed of 42, microbatch 1, and effective batch 16. A final partial accumulation group is normalized by its actual number of examples. The schedule is one artificial-data epoch followed by three expert-data epochs. Learning rates and budgets are pilot starting points, not validated biomedical optima. Eager attention is deliberately used for second-order autograd. Distributed training, quantization, and gradient checkpointing are not enabled by this runner.
+The default `--dtype bf16` follows the original GradMem BF16 setup: the frozen backbone, initial memory, per-example memory updates, projection, WRITE head and WRITE-only LoRA parameters all use BF16. The complete wrapper is converted after its writer modules are created. CUDA autocast remains enabled, while WRITE/READ cross-entropy and answer-score reductions use FP32. `--dtype fp32` selects FP32 for all parameters when running CPU checks or debugging. Both full-context baselines use the same backbone precision as GradMem, including BF16 trainable adapters for `train-sft`.
+
+Defaults are an initial seed of 42, microbatch 1, and effective batch 16. A final partial accumulation group is normalized by its actual number of examples. Both training methods use the same training loop, deterministic data order, constant learning rate (no scheduler or warmup), AdamW defaults (betas 0.9/0.999, epsilon 1e-8), weight decay 0 and gradient clipping at 1. The schedule is one artificial-data epoch followed by three expert-data epochs, retaining the optimizer across stages. Learning rates and budgets are pilot starting points, not validated biomedical optima. Eager attention is deliberately used for second-order autograd and retained for SFT. Distributed training, quantization, and gradient checkpointing are not enabled by this runner.
 
 ## 1. Environment
 
@@ -85,7 +88,7 @@ uv run --python .venv-pubmedqa/bin/python run_pubmedqa.py baseline \
   --output-dir runs/pubmedqa/baseline_dev
 ```
 
-`profile` downloads the config/tokenizer only and performs no model forward or backward passes, so model precision does not apply. It runs on CPU with the default arguments and does not check GPU BF16 support. The baseline, smoke test, training and evaluation commands use BF16 by default. Profiling reports token lengths without truncation. `--max-context-tokens N` is an optional fail-fast resource limit, never a truncation setting. Both arms are checked against the model's position limit. Inspect long examples and budget sufficient memory for complete evidence.
+`profile` downloads the config/tokenizer only and performs no model forward or backward passes, so model precision does not apply. It runs on CPU with the default arguments and does not check GPU BF16 support. The baseline, smoke test, both training commands and evaluation use BF16 by default. Profiling reports token lengths without truncation. `--max-context-tokens N` is an optional fail-fast resource limit, never a truncation setting. All conditions are checked against the model's position limit. Inspect long examples and budget sufficient memory for complete evidence.
 
 The model's Hub revision is resolved to an immutable commit and saved in metadata. Pin the same revision for all subsequent baseline/training runs:
 
@@ -102,6 +105,7 @@ The output is the highest summed log-likelihood of `yes`, `no`, or `maybe`, with
 ```bash
 uv run --python .venv-pubmedqa/bin/python run_pubmedqa.py smoke \
   --data-dir data/pubmedqa_pilot --revision "$MODEL_REVISION" \
+  --inner-lr 0.0008 \
   --output-dir runs/pubmedqa/smoke_a100
 ```
 
@@ -114,6 +118,7 @@ For a slightly longer bounded pipeline run, use `train --max-steps 10` with a se
 ```bash
 uv run --python .venv-pubmedqa/bin/python run_pubmedqa.py train \
   --data-dir data/pubmedqa_pilot --revision "$MODEL_REVISION" \
+  --inner-lr 0.0008 \
   --seed 42 --output-dir runs/pubmedqa/gradmem_seed42
 ```
 
@@ -124,12 +129,46 @@ Resume in the same output directory with the same settings:
 ```bash
 uv run --python .venv-pubmedqa/bin/python run_pubmedqa.py train \
   --data-dir data/pubmedqa_pilot --revision "$MODEL_REVISION" \
+  --inner-lr 0.0008 \
   --seed 42 --output-dir runs/pubmedqa/gradmem_seed42 --resume
 ```
 
 The frozen model is reloaded at the checkpoint's recorded revision; only writer tensors are saved. Retain `best.pt` alongside `last.pt`. Checkpoint format, writer names/shapes/dtypes, parameter precision policy, data manifest, prompt fingerprint and training settings are validated. A bounded run can resume with an increased/removed `--max-steps` limit. The outer optimizer state is retained across stages.
 
 Run metadata records `parameter_precision: "uniform"`. Start fresh output directories when switching from the earlier BF16-backbone/FP32-writer implementation: its checkpoints are rejected, and the comparison script rejects mixing old and new precision-policy metadata. Run both evaluation conditions with the updated code.
+
+### Train the full-context LoRA baseline with the same schedule
+
+Reuse the existing prepared data directory, so the exact artificial sample and expert split remain fixed. To match the completed Cedar GradMem run (`runs/pubmedqa/train_check_lr0p0008`), use its pinned model revision and these settings:
+
+```bash
+uv run --python .venv-pubmedqa/bin/python run_pubmedqa.py train-sft \
+  --data-dir data/pubmedqa_pilot \
+  --model meta-llama/Llama-3.2-3B-Instruct \
+  --revision 0cb88a4f764b7a12671c53f0838cd831a0843b95 \
+  --device cuda --dtype bf16 \
+  --learning-rate 0.0001 --microbatch 1 --effective-batch 16 \
+  --artificial-epochs 1 --expert-epochs 3 --eval-every 100 \
+  --seed 42 --output-dir runs/pubmedqa/sft_seed42
+```
+
+This performs 1,250 optimizer updates on 20,000 artificial examples, followed by 29 updates in each of three epochs on the same 450 expert examples (1,337 updates total). Each expert epoch ends with a two-example accumulation group. Only answer tokens are supervised; evidence and question tokens are masked from the loss. The prompt and three-candidate scoring are identical to the frozen full-context reference.
+
+Validation uses the same 50-example dev split every 100 updates and at each epoch end. `best.pt` maximizes dev accuracy across both stages, breaking ties by lower dev answer loss. No early stopping or test evaluation runs automatically. `best_dev/metrics.json` and `best_dev/predictions.jsonl` are ready to inspect after training. This matches the configured validation schedule; an explicit `--max-steps` stop in either method adds a validation at that stop.
+
+`last.pt` saves adapter weights, AdamW state, RNG state and progress. Resume by rerunning the exact `train-sft` command above with `--resume`. A bounded check can add `--max-steps 10` and then resume after removing the limit. Checkpoints contain only trainable adapter tensors; the pinned base model is reloaded. The loader rejects using `train` to resume SFT or `train-sft` to resume GradMem. SFT metadata records `condition: "full_context_lora"`, the complete LoRA configuration, and shared training settings; memory size, K and inner learning rate do not apply.
+
+For explicit evaluation, `evaluate` detects the checkpoint type and restores its adapters:
+
+```bash
+uv run --python .venv-pubmedqa/bin/python run_pubmedqa.py evaluate \
+  --data-dir data/pubmedqa_pilot --split dev \
+  --device cuda --dtype bf16 \
+  --checkpoint runs/pubmedqa/sft_seed42/best.pt \
+  --output-dir runs/pubmedqa/sft_seed42_dev
+```
+
+Keep `baseline` for the original frozen full-context reference; it does not load trained adapters. The new SFT path has offline tiny-model tests in FP32 and BF16. Its full 3B CUDA training and memory usage still need validation on Cedar.
 
 ## 6. Great Lakes / Armis2
 
@@ -140,10 +179,13 @@ export PUBMEDQA_PYTHON="$PWD/.venv-pubmedqa/bin/python"
 sbatch --account=YOUR_ACCOUNT --partition=gpu-rtx6000 \
   scripts/pubmedqa.slurm train \
   --data-dir data/pubmedqa_pilot --revision "$MODEL_REVISION" \
+  --inner-lr 0.0008 \
   --seed 42 --output-dir runs/pubmedqa/gradmem_seed42
 ```
 
 The template requests one GPU, eight CPUs, 64 GB system RAM, and twelve hours; adjust scheduling resources to your allocation. Create the uv environment and install its dependencies before submission, on a filesystem visible to the compute nodes, and ensure `uv` is available on the job's `PATH`. The launcher uses `uv run --python "$PUBMEDQA_PYTHON" python -u run_pubmedqa.py`; if `PUBMEDQA_PYTHON` is unset, it selects `.venv-pubmedqa/bin/python` under the submission directory. The batch job uses the prepared environment without an activation or package-install step. Use `--resume` after a time limit. Subsequent seeds 44 and 60 use separate output directories and the same prepared data. They can run as independent jobs; multiple GPUs do not automatically pool their VRAM.
+
+For the fine-tuned baseline, pass `train-sft` to the same Slurm launcher with the arguments in the preceding section and its own output directory. No environment or dependency changes are needed.
 
 ## 7. Explicit final test evaluation
 
@@ -159,13 +201,25 @@ uv run --python .venv-pubmedqa/bin/python run_pubmedqa.py evaluate \
   --checkpoint runs/pubmedqa/gradmem_seed42/best.pt \
   --output-dir runs/pubmedqa/gradmem_seed42_test
 
+uv run --python .venv-pubmedqa/bin/python run_pubmedqa.py evaluate \
+  --data-dir data/pubmedqa_pilot --split test \
+  --checkpoint runs/pubmedqa/sft_seed42/best.pt \
+  --output-dir runs/pubmedqa/sft_seed42_test
+
 uv run --python .venv-pubmedqa/bin/python summarize_pubmedqa.py \
   --baseline runs/pubmedqa/baseline_test \
   --gradmem runs/pubmedqa/gradmem_seed42_test \
   --output runs/pubmedqa/comparison_seed42.json
+
+uv run --python .venv-pubmedqa/bin/python summarize_pubmedqa.py \
+  --baseline runs/pubmedqa/sft_seed42_test \
+  --gradmem runs/pubmedqa/gradmem_seed42_test \
+  --output runs/pubmedqa/comparison_sft_seed42.json
 ```
 
-Evaluation restores memory size, K and writer settings from the checkpoint. Each example starts from M0, writes context only, and uses the resulting memory for all three candidates. Test-time WRITE keeps first-order autograd enabled but detaches each new memory state; READ does not receive the original evidence or a cached representation of it.
+For the completed Cedar run, substitute `runs/pubmedqa/train_check_lr0p0008/best.pt` for the example GradMem checkpoint path. SFT comparisons require the same seed and shared training settings; compare one SFT/GradMem seed pair per invocation. The paired interval is conditional on those selected checkpoints, not a measure of training-seed uncertainty. A matching schedule does not imply identical parameter counts or computation.
+
+GradMem evaluation restores memory size, K and writer settings from the checkpoint. Each example starts from M0, writes context only, and uses the resulting memory for all three candidates. Test-time WRITE keeps first-order autograd enabled but detaches each new memory state; READ does not receive the original evidence or a cached representation of it. SFT evaluation uses full evidence with its trained adapters active and performs no WRITE updates.
 
 Each evaluation stores predictions, candidate log-scores, evidence/question hashes, input lengths, the pre-update reconstruction losses, metadata and metrics. It reports accuracy, macro-F1, per-class recall, confusion matrix, evidence-position compression, memory-state bytes, WRITE/READ time and peak GPU memory. Timing includes first-batch overhead and three uncached candidate forwards; this is the implemented scoring workload, not optimized cached generation throughput. Compare runtime on the same GPU and microbatch. Inference peak memory includes the loaded model/writer; training peak memory is reported separately.
 
@@ -181,6 +235,6 @@ uv run --python .venv-pubmedqa/bin/python python -m pytest -q tests
 bash -n scripts/pubmedqa.slurm
 ```
 
-Tests instantiate a tiny random Llama with no network/model downloads. They cover second-order writer gradients (including a finite-difference check), BF16 memory/writer gradients and optimizer updates, frozen backbone weights, padding/EOS handling, batch invariance and reset, multi-token scoring against ordinary model logits, context exclusion at READ, writer checkpoints and dtype validation, data leakage guards, paired metrics, and exact resume equivalence across the two stages. The BF16 offline checks run on CPU; full 3B GPU memory, CUDA BF16 behavior and scientific accuracy must still be established on the target servers.
+Tests instantiate a tiny random Llama with no network/model downloads. They cover second-order writer gradients (including a finite-difference check), BF16 memory/writer gradients and optimizer updates, frozen backbone weights, padding/EOS handling, batch invariance and reset, multi-token scoring against ordinary model logits, context exclusion at READ, writer checkpoints and dtype validation, data leakage guards, paired metrics, and exact resume equivalence across the two stages. SFT checks cover answer-only loss, frozen base weights, all seven adapter targets, adapter effects at evaluation, checkpoint restoration, exact resume in FP32/BF16, CLI condition routing and matched training settings. The BF16 offline checks run on CPU. The user has completed the GradMem run on Cedar; the new full-context SFT path still requires its full 3B CUDA run.
 
 References: [GradMem paper](https://arxiv.org/abs/2603.13875), [embedding-capacity paper](https://aclanthology.org/2025.acl-long.948/), [PubMedQA](https://github.com/pubmedqa/pubmedqa), [Great Lakes hardware](https://documentation.its.umich.edu/node/4976), [Armis2 hardware](https://documentation.its.umich.edu/arc-hpc/armis2/configuration).

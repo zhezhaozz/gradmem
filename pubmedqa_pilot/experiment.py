@@ -1,4 +1,4 @@
-"""Single-device training, evaluation, provenance, and resumable writer checkpoints."""
+"""Shared single-device training, evaluation, provenance, and resumable checkpoints."""
 
 import contextlib
 import hashlib
@@ -17,7 +17,16 @@ from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer, set_se
 from grad_memgpt import GradMemGPTConfig
 from pubmedqa_pilot.data import LABELS, context_key, load_split, sha256_file, write_json
 from pubmedqa_pilot.metrics import classification_metrics
-from pubmedqa_pilot.modeling import CHAT_TEMPLATE_DATE, PROMPT_VERSION, PromptEncoder, PubMedQAGradMem, read_answers
+from pubmedqa_pilot.modeling import (CHAT_TEMPLATE_DATE, PROMPT_VERSION, PromptEncoder,
+                                    PubMedQAFullContextLoRA, PubMedQAGradMem, read_answers)
+
+
+def model_condition(model):
+    if isinstance(model, PubMedQAGradMem):
+        return "gradmem"
+    if isinstance(model, PubMedQAFullContextLoRA):
+        return "full_context_lora"
+    return "full_context"
 
 
 def precision_context(device, dtype):
@@ -83,20 +92,35 @@ def load_components(args, checkpoint=None, tokenizer_only=False):
                 raise ValueError(f"Checkpoint provenance differs: {key}")
     if tokenizer_only:
         return None, encoder, metadata
+    condition = (saved["condition"] if saved else
+                 "full_context_lora" if args.command == "train-sft" else
+                 "gradmem" if args.command in ("train", "smoke", "evaluate") else "full_context")
+    if condition not in ("gradmem", "full_context_lora", "full_context"):
+        raise ValueError(f"Unknown checkpoint condition: {condition}")
+    if checkpoint and args.command in ("train", "train-sft"):
+        expected = "gradmem" if args.command == "train" else "full_context_lora"
+        if condition != expected:
+            raise ValueError(f"{args.command} cannot resume a {condition} checkpoint")
     dtype = torch.bfloat16 if args.dtype == "bf16" else torch.float32
     base = AutoModelForCausalLM.from_pretrained(model_id, revision=resolved, torch_dtype=dtype,
                                                attn_implementation="eager")
     base.config.use_cache = False
     for param in base.parameters():
         param.requires_grad_(False)
-    if args.command in ("train", "smoke", "evaluate"):
+    if condition == "gradmem":
         cfg = GradMemGPTConfig(**checkpoint["gradmem_config"]) if checkpoint else memory_config(model_id, args)
         model = PubMedQAGradMem(cfg, backbone=base)
         if checkpoint:
             model.load_writer_state(checkpoint["writer"])
+    elif condition == "full_context_lora":
+        model = PubMedQAFullContextLoRA(base, checkpoint["lora_config"] if checkpoint else None)
+        if checkpoint:
+            model.load_adapter_state(checkpoint["adapter"])
+        metadata["lora_config"] = model.lora_config
     else:
         model = base
     model.to(device)
+    metadata["condition"] = model_condition(model)
     metadata["device_name"] = torch.cuda.get_device_name(device) if device.type == "cuda" else "cpu"
     metadata["trainable_parameters"] = sum(p.numel() for p in model.parameters() if p.requires_grad)
     metadata["frozen_parameters"] = sum(p.numel() for p in model.parameters() if not p.requires_grad)
@@ -117,6 +141,7 @@ def encode_rows(rows, encoder, max_positions, memory_tokens):
 
 def evaluate(model, encoder, rows, metadata, device, batch_size=1, dtype="bf16"):
     is_memory = isinstance(model, PubMedQAGradMem)
+    reader = model.model if isinstance(model, PubMedQAFullContextLoRA) else model
     memory_size = model.n_mem_tokens if is_memory else 0
     examples = encode_rows(rows, encoder, metadata["max_position_embeddings"], memory_size)
     was_training = model.training
@@ -142,7 +167,7 @@ def evaluate(model, encoder, rows, metadata, device, batch_size=1, dtype="bf16")
                     for label in LABELS:
                         candidates = [encoder.candidates[label]] * len(batch)
                         scores, _ = (model.read_answers(memory, batch, candidates) if is_memory
-                                     else read_answers(model, batch, candidates))
+                                     else read_answers(reader, batch, candidates))
                         columns.append(scores)
                 scores = torch.stack(columns, dim=1).float().cpu()
             if not torch.isfinite(scores).all():
@@ -204,13 +229,18 @@ def load_checkpoint(path):
 
 
 def checkpoint_payload(model, metadata):
+    if isinstance(model, PubMedQAFullContextLoRA):
+        return {"format_version": 1, "adapter": model.adapter_state(),
+                "lora_config": model.lora_config, "metadata": metadata}
     return {"format_version": 1, "writer": model.writer_state(),
             "gradmem_config": model.config.to_dict(), "metadata": metadata}
 
 
-def training_settings(args):
+def training_settings(args, is_memory=True):
     keys = ("seed", "microbatch", "effective_batch", "learning_rate", "artificial_epochs",
-            "expert_epochs", "eval_every", "max_context_tokens", "dtype", "memory_tokens", "K", "inner_lr")
+            "expert_epochs", "eval_every", "max_context_tokens", "dtype")
+    if is_memory:
+        keys += ("memory_tokens", "K", "inner_lr")
     return {key: getattr(args, key) for key in keys}
 
 
@@ -227,7 +257,7 @@ def train(args, model, encoder, metadata, resume=None):
     optimizer = torch.optim.AdamW(params, lr=args.learning_rate, weight_decay=0.0)
     progress = {"epoch_index": 0, "next_example": 0, "step": 0, "best_accuracy": -1.0,
                 "best_loss": float("inf"), "last_eval_step": -1}
-    settings = training_settings(args)
+    settings = training_settings(args, is_memory=isinstance(model, PubMedQAGradMem))
     if resume:
         if resume["training_settings"] != settings:
             raise ValueError("Resume requires identical training settings (max-steps may be increased)")
@@ -238,7 +268,9 @@ def train(args, model, encoder, metadata, resume=None):
         torch.set_rng_state(resume["torch_rng_state"])
         if device.type == "cuda" and resume.get("cuda_rng_state") is not None:
             torch.cuda.set_rng_state(resume["cuda_rng_state"], device)
-    metadata = {**metadata, "training_settings": settings, "condition": "gradmem"}
+    metadata = {**metadata, "training_settings": settings, "condition": model_condition(model)}
+    if isinstance(model, PubMedQAFullContextLoRA):
+        metadata["lora_config"] = model.lora_config
     write_json(out / "metadata.json", metadata)
     write_json(out / "arguments.json", vars(args))
     started = time.perf_counter()
@@ -294,7 +326,7 @@ def train(args, model, encoder, metadata, resume=None):
                     loss, _ = model.answer_loss(batch, encoder)
                     weighted = loss * (len(batch) / len(indices))
                 if not torch.isfinite(weighted):
-                    raise FloatingPointError("Non-finite outer loss")
+                    raise FloatingPointError("Non-finite answer loss")
                 weighted.backward()
                 loss_value += weighted.detach().item()
             norm = torch.nn.utils.clip_grad_norm_(params, 1.0, error_if_nonfinite=True)

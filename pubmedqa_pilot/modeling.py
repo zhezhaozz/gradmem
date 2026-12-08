@@ -1,8 +1,9 @@
-"""Masked, separate WRITE/READ operations for the fixed PubMedQA pilot."""
+"""Full-context LoRA and separate WRITE/READ operations for the PubMedQA pilot."""
 
 from dataclasses import dataclass
 
 import torch
+from peft import LoraConfig, TaskType, get_peft_model
 from torch.nn import functional as F
 from torch.nn.utils.rnn import pad_sequence
 
@@ -14,6 +15,12 @@ CHAT_TEMPLATE_DATE = "01 Jan 2025"  # Freeze templates that otherwise insert tod
 MARKER = "<<<PUBMEDQA_EVIDENCE_PLACEHOLDER>>>"
 INSTRUCTION = ("Answer the research question using the supplied biomedical evidence. "
                "Respond with exactly yes, no, or maybe.")
+
+
+def full_context_lora_config():
+    """Match the pilot writer's LoRA capacity and targets, applied at READ."""
+    return {"r": 8, "lora_alpha": 16, "lora_dropout": 0.0, "bias": "none",
+            "target_modules": ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]}
 
 
 @dataclass
@@ -134,6 +141,55 @@ def read_answers(base_model, examples, candidate_ids, memories=None):
     return scores, counts
 
 
+class PubMedQAFullContextLoRA(torch.nn.Module):
+    """Answer-only SFT with full evidence; adapters stay active during evaluation."""
+
+    n_mem_tokens = 0
+
+    def __init__(self, backbone, lora_config=None):
+        super().__init__()
+        self.lora_config = full_context_lora_config() if lora_config is None else lora_config
+        if self.lora_config != full_context_lora_config():
+            raise ValueError("Full-context baseline requires the fixed rank-8 pilot LoRA configuration")
+        dtype = backbone.get_input_embeddings().weight.dtype
+        backbone.config.use_cache = False
+        for param in backbone.parameters():
+            param.requires_grad_(False)
+        self.model = get_peft_model(backbone, LoraConfig(task_type=TaskType.CAUSAL_LM, **self.lora_config))
+        # PEFT may promote adapters to FP32; use the same uniform policy as GradMem.
+        self.to(dtype=dtype)
+
+    def answer_loss(self, examples, encoder):
+        logp, counts = read_answers(self.model, examples, [encoder.candidates[e.label] for e in examples])
+        return (-logp / counts).mean(), {}
+
+    def adapter_state(self):
+        return trainable_state(self)
+
+    def load_adapter_state(self, state):
+        load_trainable_state(self, state, "Adapter")
+
+
+def trainable_state(model):
+    return {name: p.detach().cpu().clone() for name, p in model.named_parameters() if p.requires_grad}
+
+
+def load_trainable_state(model, state, component):
+    expected = {name for name, p in model.named_parameters() if p.requires_grad}
+    if set(state) != expected:
+        raise ValueError(f"{component} checkpoint mismatch: missing={expected - set(state)}, extra={set(state) - expected}")
+    parameters = dict(model.named_parameters())
+    # Validate every tensor before modifying any parameter.
+    for name, value in state.items():
+        if value.shape != parameters[name].shape:
+            raise ValueError(f"{component} shape mismatch: {name}")
+        if value.dtype != parameters[name].dtype:
+            raise ValueError(f"{component} dtype mismatch: {name}: {value.dtype} != {parameters[name].dtype}")
+    with torch.no_grad():
+        for name, value in state.items():
+            parameters[name].copy_(value)
+
+
 class PubMedQAGradMem(GradMemGPT):
     """Reuse upstream memory/LoRA/head initialization with a masked pilot interface.
 
@@ -206,17 +262,7 @@ class PubMedQAGradMem(GradMemGPT):
 
     def writer_state(self):
         """Save trainable writer tensors only; the frozen backbone is reproducibly reloaded."""
-        return {name: p.detach().cpu().clone() for name, p in self.named_parameters() if p.requires_grad}
+        return trainable_state(self)
 
     def load_writer_state(self, state):
-        expected = {name for name, p in self.named_parameters() if p.requires_grad}
-        if set(state) != expected:
-            raise ValueError(f"Writer checkpoint mismatch: missing={expected - set(state)}, extra={set(state) - expected}")
-        parameters = dict(self.named_parameters())
-        with torch.no_grad():
-            for name, value in state.items():
-                if value.shape != parameters[name].shape:
-                    raise ValueError(f"Writer shape mismatch: {name}")
-                if value.dtype != parameters[name].dtype:
-                    raise ValueError(f"Writer dtype mismatch: {name}: {value.dtype} != {parameters[name].dtype}")
-                parameters[name].copy_(value)
+        load_trainable_state(self, state, "Writer")

@@ -89,9 +89,10 @@ You can also generate data with `notebooks/dump_dataset.ipynb` (uses `kv_dataset
 ### PubMedQA biomedical evidence-compression pilot
 
 The [PubMedQA pilot guide](docs/pubmedqa_pilot.md) implements the paired comparison
-of a frozen Llama-3.2-3B-Instruct reader with full evidence versus a meta-trained
-GradMem writer (32 memory vectors, two WRITE updates). It includes official-split
-preparation, a development baseline, bounded gradient checks, two-stage training
+of a meta-trained GradMem writer (32 memory vectors, two WRITE updates) with
+both a frozen full-context Llama-3.2-3B-Instruct reference and a full-context LoRA
+baseline trained with the same data and schedule (`train-sft`). It includes official-split
+preparation, development evaluation, bounded gradient checks, two-stage training
 with resume, paired evaluation, and a single-GPU Slurm template. Follow the guide's
 `uv` setup with `requirements-pubmedqa.txt` and `uv run` commands for this
 eager-attention pilot environment.

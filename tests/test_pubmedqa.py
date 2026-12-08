@@ -14,9 +14,9 @@ from transformers import AutoModelForCausalLM, LlamaConfig
 from grad_memgpt import GradMemGPTConfig
 from pubmedqa_pilot.data import (LABELS, SPLIT_FILES, context_key, load_split, record,
                                 sample_artificial, sha256_file, write_json)
-from pubmedqa_pilot.experiment import (evaluate, load_checkpoint, load_components, smoke, train)
+from pubmedqa_pilot.experiment import (checkpoint_payload, evaluate, load_checkpoint, load_components, smoke, train)
 from pubmedqa_pilot.metrics import classification_metrics, compare_predictions
-from pubmedqa_pilot.modeling import (EncodedExample, PromptEncoder, PubMedQAGradMem,
+from pubmedqa_pilot.modeling import (EncodedExample, PromptEncoder, PubMedQAFullContextLoRA, PubMedQAGradMem,
                                     answer_log_probs, build_read_batch, read_answers)
 
 
@@ -382,3 +382,189 @@ def test_training_resume_and_evaluation_without_test_access(tmp_path, dtype):
     smoke_out.mkdir()
     smoke(training_args(data, smoke_out, dtype=dtype), restored, encoder, metadata)
     assert json.loads((smoke_out / "smoke.json").read_text())["passed"]
+
+
+def tiny_sft_model(dtype=torch.float32):
+    config = LlamaConfig(vocab_size=64, hidden_size=16, intermediate_size=32,
+                        num_hidden_layers=1, num_attention_heads=2, num_key_value_heads=1,
+                        max_position_embeddings=512, pad_token_id=0, bos_token_id=1, eos_token_id=2)
+    return PubMedQAFullContextLoRA(AutoModelForCausalLM.from_config(
+        config, torch_dtype=dtype, attn_implementation="eager"))
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_sft_answer_only_loss_adapter_effect_and_checkpoint(dtype):
+    model = tiny_sft_model(dtype)
+    assert all(p.dtype == dtype for p in model.parameters())
+    encoder = PromptEncoder(ToyTokenizer())
+    batch = examples()
+    answers = [encoder.candidates[e.label] for e in batch]
+    before = {n: p.detach().clone() for n, p in model.named_parameters()}
+    inputs, mask, targets = build_read_batch(model.model, batch, answers)
+    assert targets.ne(-100).sum(1).tolist() == [1, 2]
+    with torch.no_grad():
+        logits = model.model(inputs_embeds=inputs, attention_mask=mask, use_cache=False).logits
+        expected_scores, counts = answer_log_probs(logits, targets)
+    loss, _ = model.answer_loss(batch, encoder)
+    torch.testing.assert_close(loss, (-expected_scores / counts).mean(), atol=1e-5, rtol=1e-5)
+    assert loss.dtype == torch.float32
+    loss.backward()
+    trainable = []
+    targets_seen = set()
+    for name, param in model.named_parameters():
+        if param.requires_grad:
+            assert "lora_" in name
+            assert param.grad is not None and torch.isfinite(param.grad).all()
+            trainable.append(param)
+            targets_seen.add(name.split(".lora_")[0].rsplit(".", 1)[1])
+        else:
+            assert param.grad is None
+    assert targets_seen == set(model.lora_config["target_modules"])
+    torch.nn.utils.clip_grad_norm_(trainable, 1., error_if_nonfinite=True)
+    torch.optim.AdamW(trainable, lr=0.05, weight_decay=0).step()
+    assert any(not torch.equal(before[n], p) for n, p in model.named_parameters() if p.requires_grad)
+    assert all(torch.equal(before[n], p) for n, p in model.named_parameters() if not p.requires_grad)
+    model.eval()
+    with torch.no_grad():
+        active, _ = read_answers(model.model, batch, answers)
+        with model.model.disable_adapter():
+            disabled, _ = read_answers(model.model, batch, answers)
+        altered = copy.deepcopy(batch)
+        altered[0].context = [40, 41, 42]
+        changed, _ = read_answers(model.model, altered, answers)
+    torch.testing.assert_close(disabled, expected_scores, atol=1e-5, rtol=1e-5)
+    assert not torch.equal(active, disabled), "Evaluation must use trained adapters"
+    assert not torch.equal(active[0], changed[0]), "Full evidence must reach the fine-tuned reader"
+    payload = checkpoint_payload(model, {"condition": "full_context_lora"})
+    assert "writer" not in payload and "gradmem_config" not in payload
+    assert all("lora_" in n and value.dtype == dtype for n, value in payload["adapter"].items())
+    with torch.no_grad():
+        trainable[0].add_(1)
+    model.load_adapter_state(payload["adapter"])
+    for n, value in model.adapter_state().items():
+        assert torch.equal(value, payload["adapter"][n])
+    with pytest.raises(ValueError, match="Adapter checkpoint mismatch"):
+        model.load_adapter_state({})
+    bad = dict(payload["adapter"])
+    key = next(iter(bad))
+    bad[key] = bad[key].flatten()
+    with pytest.raises(ValueError, match="Adapter shape mismatch"):
+        model.load_adapter_state(bad)
+    bad[key] = payload["adapter"][key].double()
+    with pytest.raises(ValueError, match="Adapter dtype mismatch"):
+        model.load_adapter_state(bad)
+
+
+@pytest.mark.parametrize("dtype", ["fp32", "bf16"])
+def test_sft_resume_stage_schedule_and_no_test_access(tmp_path, dtype):
+    data = prepared_toy_data(tmp_path / "data")
+    (data / "test.jsonl").unlink()
+    encoder = PromptEncoder(ToyTokenizer())
+    metadata = {"max_position_embeddings": 512, "seed": 42, "manifest_sha256": sha256_file(data / "manifest.json")}
+    initial = tiny_sft_model(torch.bfloat16 if dtype == "bf16" else torch.float32)
+    full, resumed = copy.deepcopy(initial), copy.deepcopy(initial)
+    full_out, resumed_out = tmp_path / "full", tmp_path / "resumed"
+    full_out.mkdir()
+    resumed_out.mkdir()
+
+    def args(out, max_steps=None):
+        value = training_args(data, out, max_steps=max_steps, dtype=dtype)
+        value.command, value.expert_epochs = "train-sft", 3
+        return value
+
+    train(args(full_out), full, encoder, metadata)
+    # Stop at the stage boundary and restore the adapter and AdamW state.
+    train(args(resumed_out, 2), resumed, encoder, metadata)
+    checkpoint = load_checkpoint(resumed_out / "last.pt")
+    assert checkpoint["metadata"]["condition"] == "full_context_lora"
+    assert not {"memory_tokens", "K", "inner_lr"} & set(checkpoint["training_settings"])
+    restored = copy.deepcopy(initial)
+    restored.load_adapter_state(checkpoint["adapter"])
+    train(args(resumed_out), restored, encoder, metadata, checkpoint)
+    for name, value in full.adapter_state().items():
+        torch.testing.assert_close(value, restored.adapter_state()[name], rtol=0, atol=0)
+    events = [json.loads(line) for line in (full_out / "training.jsonl").read_text().splitlines()]
+    updates = [e for e in events if e["event"] == "train"]
+    assert [(e["stage"], e["epoch"], e["examples"]) for e in updates] == [
+        (stage, epoch, count) for stage, epoch in [("artificial_train", 1), ("expert_train", 1),
+                                                  ("expert_train", 2), ("expert_train", 3)] for count in (2, 1)]
+    validations = [e for e in events if e["event"] == "validation"]
+    expected_best = max(validations, key=lambda e: (e["accuracy"], -e["answer_loss"]))
+    assert load_checkpoint(full_out / "best.pt")["selection"]["step"] == expected_best["step"]
+    rows = load_split(data, "dev")
+    pred, metrics = evaluate(restored, encoder, rows, metadata, torch.device("cpu"), 2, dtype)
+    assert metrics["n"] == 3 and metrics["write_seconds"] == 0
+    assert all(p["memory_tokens"] == 0 and p["write_losses_before_updates"] is None for p in pred)
+    assert json.loads((resumed_out / "training_summary.json").read_text())["completed_schedule"]
+
+
+def test_sft_cli_training_evaluation_and_wrong_resume_rejected(tmp_path, monkeypatch):
+    from run_pubmedqa import main
+
+    initial = tiny_sft_model().model.get_base_model()
+    # Use a pristine base each time; the loader adds its own adapters.
+    config = initial.config
+    config._commit_hash = "pinned"
+    torch.manual_seed(7)
+    base = AutoModelForCausalLM.from_config(config, attn_implementation="eager")
+    monkeypatch.setattr("pubmedqa_pilot.experiment.AutoConfig.from_pretrained", lambda *a, **kw: config)
+    monkeypatch.setattr("pubmedqa_pilot.experiment.AutoTokenizer.from_pretrained", lambda *a, **kw: ToyTokenizer())
+    monkeypatch.setattr("pubmedqa_pilot.experiment.AutoModelForCausalLM.from_pretrained", lambda *a, **kw: copy.deepcopy(base))
+    data = prepared_toy_data(tmp_path / "data")
+    out, evaluated = tmp_path / "train", tmp_path / "evaluation"
+    common = ["--data-dir", str(data), "--device", "cpu", "--dtype", "fp32"]
+    argv = ["run_pubmedqa.py", "train-sft", *common, "--output-dir", str(out), "--max-steps", "1"]
+    monkeypatch.setattr(sys, "argv", argv)
+    main()
+    saved = load_checkpoint(out / "best.pt")
+    assert saved["metadata"]["condition"] == "full_context_lora"
+    monkeypatch.setattr(sys, "argv", ["run_pubmedqa.py", "evaluate", *common, "--output-dir", str(evaluated),
+                                     "--checkpoint", str(out / "best.pt"), "--split", "dev"])
+    main()
+    meta = json.loads((evaluated / "metadata.json").read_text())
+    assert meta["condition"] == "full_context_lora" and "gradmem_config" not in meta
+    assert meta["training_seed"] == 42 and meta["lora_config"] == saved["lora_config"]
+    # Evaluation must reconstruct the trained model, not silently score the base.
+    assert (evaluated / "predictions.jsonl").read_text() == (out / "best_dev" / "predictions.jsonl").read_text()
+    argv[1] = "train"
+    monkeypatch.setattr(sys, "argv", [*argv, "--resume"])
+    with pytest.raises(ValueError, match="train cannot resume a full_context_lora checkpoint"):
+        main()
+
+
+def test_summary_accepts_sft_and_rejects_unmatched_training(tmp_path, monkeypatch):
+    from summarize_pubmedqa import main
+
+    data = prepared_toy_data(tmp_path / "data")
+    base, memory = tmp_path / "sft", tmp_path / "memory"
+    base.mkdir()
+    memory.mkdir()
+    args = training_args(data, base)
+    from pubmedqa_pilot.experiment import training_settings
+    shared = {"model_id": "test", "model_revision": "pinned", "tokenizer_revision": "pinned",
+              "chat_template_sha256": "template", "chat_template_date": "01 Jan 2025", "prompt_version": "v1",
+              "candidate_token_ids": {}, "candidate_scoring": "sum", "manifest_sha256": "manifest", "dtype": "fp32",
+              "parameter_precision": "uniform", "split": "dev", "training_seed": 42}
+    write_json(base / "metadata.json", {**shared, "condition": "full_context_lora",
+                                        "training_settings": training_settings(args, is_memory=False)})
+    mem_meta = {**shared, "condition": "gradmem", "training_settings": training_settings(args), "gradmem_config": {"K": 2}}
+    write_json(memory / "metadata.json", mem_meta)
+    rows = [{"pmid": str(i), "gold": label, "prediction": label} for i, label in enumerate(LABELS)]
+    for directory in (base, memory):
+        (directory / "predictions.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    output = tmp_path / "summary.json"
+    argv = ["summarize_pubmedqa.py", "--baseline", str(base), "--gradmem", str(memory),
+            "--output", str(output), "--bootstrap-samples", "100"]
+    monkeypatch.setattr(sys, "argv", argv)
+    main()
+    result = json.loads(output.read_text())
+    assert result["baseline_condition"] == "full_context_lora" and result["mean_accuracy_difference_pp"] == 0
+    mem_meta["training_settings"]["effective_batch"] = 16
+    write_json(memory / "metadata.json", mem_meta)
+    with pytest.raises(ValueError, match="Unmatched training setting: effective_batch"):
+        main()
+    mem_meta["training_settings"]["effective_batch"] = args.effective_batch
+    mem_meta["training_seed"] = 44
+    write_json(memory / "metadata.json", mem_meta)
+    with pytest.raises(ValueError, match="same training seed"):
+        main()
