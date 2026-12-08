@@ -124,6 +124,10 @@ uv run --python .venv-pubmedqa/bin/python run_pubmedqa.py train \
 
 Development evaluation runs every 100 optimizer updates and at each epoch end. The selected `best.pt` maximizes development accuracy across both stages, breaking ties by lower development answer loss. `best_dev/` retains its predictions. `last.pt` contains writer tensors, optimizer state, RNG state, stage/epoch progress, and the next example offset; it is atomically replaced at validation checkpoints and shutdown. An interrupted job can lose work since its most recent checkpoint.
 
+Every GradMem training update in `training.jsonl` also records `write_loss` and `write_losses_before_updates`, alongside `answer_loss`. `write_losses_before_updates` is a length-K list of reconstruction cross-entropies, averaged over the examples in that optimizer update. Each example's reconstruction loss is first averaged over its non-padding evidence tokens; examples then receive equal weight, including uneven microbatches and final partial accumulation groups. `write_loss` is the mean of those K values. These same fields appear in the console at step 1 and every 10 steps.
+
+For K=2, the two entries are losses at M0 (before WRITE update 1) and M1 (before WRITE update 2). They do **not** include the loss at M2 after the final update. Logging reuses detached losses already computed for WRITE, adds no model forward pass and does not change the training objective. `train-sft` has no reconstruction loss, so its logs contain only the existing answer-loss fields. No flag is needed. Older log entries cannot be backfilled from the final checkpoint; new runs and unfinished runs resumed with this code record the fields from their next update onward.
+
 Resume in the same output directory with the same settings:
 
 ```bash

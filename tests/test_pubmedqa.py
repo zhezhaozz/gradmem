@@ -373,6 +373,15 @@ def test_training_resume_and_evaluation_without_test_access(tmp_path, dtype):
     train(training_args(data, resumed_out, dtype=dtype), restored, encoder, metadata, checkpoint)
     for name, value in full.writer_state().items():
         torch.testing.assert_close(value, restored.writer_state()[name], rtol=0, atol=0)
+    full_events = [json.loads(line) for line in (full_out / "training.jsonl").read_text().splitlines()]
+    resumed_events = [json.loads(line) for line in (resumed_out / "training.jsonl").read_text().splitlines()]
+    full_updates = [e for e in full_events if e["event"] == "train"]
+    resumed_updates = [e for e in resumed_events if e["event"] == "train"]
+    assert [e["write_losses_before_updates"] for e in full_updates] == [e["write_losses_before_updates"] for e in resumed_updates]
+    for event in full_updates:
+        assert len(event["write_losses_before_updates"]) == initial.K
+        assert np.isfinite(event["write_losses_before_updates"]).all()
+        assert event["write_loss"] == pytest.approx(np.mean(event["write_losses_before_updates"]))
     rows = load_split(data, "dev")
     pred, metrics = evaluate(restored, encoder, rows, metadata, torch.device("cpu"), batch_size=2, dtype=dtype)
     assert len(pred) == metrics["n"] == 3
@@ -485,6 +494,7 @@ def test_sft_resume_stage_schedule_and_no_test_access(tmp_path, dtype):
         torch.testing.assert_close(value, restored.adapter_state()[name], rtol=0, atol=0)
     events = [json.loads(line) for line in (full_out / "training.jsonl").read_text().splitlines()]
     updates = [e for e in events if e["event"] == "train"]
+    assert all("write_loss" not in e and "write_losses_before_updates" not in e for e in updates)
     assert [(e["stage"], e["epoch"], e["examples"]) for e in updates] == [
         (stage, epoch, count) for stage, epoch in [("artificial_train", 1), ("expert_train", 1),
                                                   ("expert_train", 2), ("expert_train", 3)] for count in (2, 1)]
@@ -568,3 +578,28 @@ def test_summary_accepts_sft_and_rejects_unmatched_training(tmp_path, monkeypatc
     write_json(memory / "metadata.json", mem_meta)
     with pytest.raises(ValueError, match="same training seed"):
         main()
+
+
+def test_training_write_loss_weights_uneven_microbatches_and_partial_updates(tmp_path):
+    data = prepared_toy_data(tmp_path / "data")
+    encoder = PromptEncoder(ToyTokenizer())
+    model = tiny_model()
+    out = tmp_path / "train"
+    out.mkdir()
+    args = training_args(data, out)
+    args.microbatch, args.effective_batch = 2, 4
+    metadata = {"max_position_embeddings": 512, "seed": 42}
+    # Three examples form a partial optimizer group and microbatches of 2 + 1.
+    # Evaluate them together as an independent reference for the first update.
+    rows = load_split(data, "artificial_train")
+    reference = copy.deepcopy(model)
+    batch = [encoder.encode(row) for row in rows]
+    ids, mask = encoder.contexts(batch, torch.device("cpu"))
+    _, stats = reference.write_context(ids, mask, meta_train=True)
+    expected = np.asarray(stats["write_losses"]).mean(axis=0)
+    train(args, model, encoder, metadata)
+    events = [json.loads(line) for line in (out / "training.jsonl").read_text().splitlines()]
+    first = next(e for e in events if e["event"] == "train")
+    assert first["examples"] == 3
+    np.testing.assert_allclose(first["write_losses_before_updates"], expected, rtol=1e-6, atol=1e-6)
+    assert first["write_loss"] == pytest.approx(expected.mean(), rel=1e-6)

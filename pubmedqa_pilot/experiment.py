@@ -320,15 +320,21 @@ def train(args, model, encoder, metadata, resume=None):
             sync(device)
             update_start = time.perf_counter()
             loss_value = 0.0
+            write_loss_sums = None
             for micro_start in range(0, len(indices), args.microbatch):
                 batch = [encoded[split][i] for i in indices[micro_start:micro_start + args.microbatch]]
                 with precision_context(device, args.dtype):
-                    loss, _ = model.answer_loss(batch, encoder)
+                    loss, stats = model.answer_loss(batch, encoder)
                     weighted = loss * (len(batch) / len(indices))
                 if not torch.isfinite(weighted):
                     raise FloatingPointError("Non-finite answer loss")
                 weighted.backward()
                 loss_value += weighted.detach().item()
+                if "write_losses" in stats:
+                    # Detached per-example token means, one column per inner update.
+                    # Sum examples so uneven microbatches get their actual weight.
+                    micro_sums = np.asarray(stats["write_losses"], dtype=np.float64).sum(axis=0)
+                    write_loss_sums = micro_sums if write_loss_sums is None else write_loss_sums + micro_sums
             norm = torch.nn.utils.clip_grad_norm_(params, 1.0, error_if_nonfinite=True)
             optimizer.step()
             optimizer.zero_grad(set_to_none=True)
@@ -340,6 +346,10 @@ def train(args, model, encoder, metadata, resume=None):
             event = {"event": "train", "step": progress["step"], "stage": split, "epoch": epoch + 1,
                      "answer_loss": loss_value, "gradient_norm": float(norm),
                      "update_seconds": time.perf_counter() - update_start, "examples": len(indices)}
+            if write_loss_sums is not None:
+                write_means = write_loss_sums / len(indices)
+                event.update({"write_loss": float(write_means.mean()),
+                              "write_losses_before_updates": write_means.tolist()})
             append_log(out / "training.jsonl", event)
             if progress["step"] == 1 or progress["step"] % 10 == 0:
                 print(json.dumps(event), flush=True)
